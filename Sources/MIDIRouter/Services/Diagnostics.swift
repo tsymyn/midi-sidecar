@@ -16,7 +16,6 @@ final class Diagnostics {
     func record(_ status: String) {
         guard status != previousStatus else { return }
         previousStatus = status
-        guard enabled else { return }
         history.append(["at": Date.now.ISO8601Format(), "status": status])
         if history.count > 50 { history.removeFirst() }
     }
@@ -126,7 +125,7 @@ final class Diagnostics {
         }
     }
 
-    private func snapshot(_ model: RoutingModel) -> Data {
+    func snapshot(_ model: RoutingModel) -> Data {
         let ports: [[String: Any]] = model.graph.nodes.map { node in
             let meter = model.activity[node.endpoint]
             let channels = meter?.channels ?? 0

@@ -9,7 +9,7 @@ You need macOS 14 or later and Xcode 16 or later with its command-line tools sel
 ```sh
 git clone https://github.com/tsymyn/midi-sidecar.git
 cd midi-sidecar
-git switch --detach v0.2.7
+git switch --detach v0.2.8
 ./script/build_and_run.sh
 ```
 
@@ -26,7 +26,7 @@ The script builds the release executable, stages `dist/MIDI Sidecar.app`, and op
 
 ## Remote diagnostics
 
-Enable **Diagnostics** in the instance you want to inspect. From another Mac, use the SSH account that runs MIDI Sidecar:
+Use **Diagnostics → Save Diagnostics…** to export a JSON snapshot without setting up SSH. To query a running instance remotely, enable **Diagnostics** in the instance you want to inspect. From another Mac, use the SSH account that runs MIDI Sidecar:
 
 ```sh
 ./script/sidecar-diagnostics user@production-mac.local
