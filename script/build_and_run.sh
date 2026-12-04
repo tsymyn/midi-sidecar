@@ -21,6 +21,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Sidecar.icns"
 cp "$binary" "$app/Contents/MacOS/MIDIRouter"
+cp LICENSE "$app/Contents/Resources/LICENSE"
 version="$(cat VERSION)"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

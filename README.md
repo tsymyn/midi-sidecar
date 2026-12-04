@@ -47,3 +47,7 @@ git switch -c feature/your-change
 ```
 
 `VERSION` drives the app bundle version. For a release, update it in a pull request and create a matching annotated `vMAJOR.MINOR.PATCH` tag on the merged commit.
+
+## License
+
+MIDI Sidecar is licensed under the [MIT License](LICENSE).
