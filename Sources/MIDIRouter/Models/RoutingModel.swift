@@ -171,6 +171,7 @@ struct DeviceActivity: Equatable {
     var cc: UInt64 = 0
     var channels: UInt16 = 0
     var latency: Double? = nil
+    var timingOffset: Double = 0
 
     static func recent(_ stamp: UInt64, now: UInt64) -> Bool {
         stamp > 0 && stamp <= now && routerMilliseconds(now - stamp) <= 300_000
@@ -196,6 +197,9 @@ final class RoutingModel {
     let diagnostics = Diagnostics()
     private(set) var graph: RoutingGraph
     private(set) var endpoints: [Endpoint] = []
+    static let timingGraphCapacity = 60
+    private(set) var timingGraphs: [String: [Double]] = [:]
+    private var lastGraphSample: UInt64 = 0
     private(set) var peerPositions: [String: CGPoint] = [:]
     private(set) var peerActivity: [String: [Bool: DeviceActivity]] = [:]
     private var peerSince: UInt64 = 0
@@ -270,7 +274,9 @@ final class RoutingModel {
             meters[id] = DeviceActivity(last: last, clock: max(old?.clock ?? 0, reading.clock),
                                        cc: max(old?.cc ?? 0, reading.cc),
                                        channels: reading.channels,
-                                       latency: reading.latency == 0 ? old?.latency : routerMilliseconds(reading.latency))
+                                       latency: reading.latency == 0 ? old?.latency : routerMilliseconds(reading.latency),
+                                       timingOffset: routerMilliseconds(reading.timingOffset.magnitude) *
+                                           (reading.timingOffset < 0 ? -1 : 1))
             if forPeer, var meter = meters[id] {
                 if meter.clock < peerSince { meter.clock = 0 }
                 if meter.cc < peerSince { meter.cc = 0 }
@@ -324,10 +330,30 @@ final class RoutingModel {
             peerActivity[id] = peerMeters
         }
         if activity != meters { activity = meters }
+        if routerMilliseconds(now - lastGraphSample) >= 1000 {
+            lastGraphSample = now
+            updateTimingGraphs()
+        }
         if received != counts { received = counts }
         if active != recent { active = recent }
         timings = newTimings
         errors = errorCount
+    }
+
+    private func updateTimingGraphs() {
+        let local = cards.map { card in
+            ("device:" + card.id, card.ports.compactMap { activity[$0.endpoint] })
+        }
+        let remote = peerActivity.map { ("peer:" + $0.key, Array($0.value.values)) }
+        var graphs: [String: [Double]] = [:]
+        for (key, meters) in local + remote {
+            guard let newest = meters.max(by: { $0.last < $1.last }) else { continue }
+            var history = timingGraphs[key] ?? []
+            history.append(newest.timingOffset)
+            if history.count > Self.timingGraphCapacity { history.removeFirst() }
+            graphs[key] = history
+        }
+        if graphs != timingGraphs { timingGraphs = graphs }
     }
 
     func createVirtualDevice(named proposed: String) -> String? {
