@@ -2,6 +2,7 @@ import CoreMIDI
 import Darwin
 import Foundation
 import Network
+import MIDIEngine
 
 @MainActor @Observable
 final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
@@ -13,6 +14,10 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         fileprivate var address: Data
         var available = true
         var unstable = false
+
+        static func offline(id: String, name: String) -> Self {
+            Self(id: id, name: name, host: "", isLocal: false, address: Data(), available: false)
+        }
 
         var label: String {
             let app = ["Playback", "Ableton Live", "Live"].first {
@@ -29,7 +34,18 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
     private(set) var discovered: [Discovered] = []
     private(set) var status = ""
     private(set) var active = false
-    private(set) var selected: Discovered?
+    struct PeerSession {
+        fileprivate var transport: RTPMIDITransport
+        fileprivate var generation: UUID
+        fileprivate var address: Data
+        fileprivate var failureSince: Date?
+        var status: String
+        var connected: Bool { status.hasPrefix("Connected") }
+    }
+
+    private(set) var peerSessions: [String: PeerSession] = [:]
+    private var retryAfter: [String: Date] = [:]
+    private(set) var errorNotice = ""
     var name = UserDefaults.standard.string(forKey: "networkSessionName") ?? "MIDI Router RTP"
     private var transport: RTPMIDITransport?
     private var advertised: NetService?
@@ -40,17 +56,74 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
     private var resolving: Set<String> = []
     private var services: [String: NetService] = [:]
     private var generation = UUID()
-    private var retryTask: Task<Void, Never>?
-    private var failureSince: Date?
 
     private var connectedName: String?
-    var peerLabel: String? { selected?.label ?? connectedName }
+    var peerLabel: String? { connectedName }
 
     var source: MIDIEndpointRef? { transport?.endpoints.first }
 
     var destination: MIDIEndpointRef? { transport?.destination }
 
     var endpoints: Set<MIDIEndpointRef> { Set(transport?.endpoints ?? []) }
+
+    static let peerKeyPrefix = "router-peer:"
+    static func peerKey(_ id: String) -> String { peerKeyPrefix + id }
+    static func peerID(_ key: String) -> String? {
+        key.hasPrefix(peerKeyPrefix) ? String(key.dropFirst(peerKeyPrefix.count)) : nil
+    }
+
+    func peerForEndpoint(_ ref: MIDIEndpointRef) -> String? {
+        peerSessions.first { $0.value.transport.endpoints.contains(ref) }?.key
+    }
+
+    func meterSlot(for ref: MIDIEndpointRef) -> UInt32? {
+        if endpoints.contains(ref) { return 0 }
+        return peerSessions.values.first { $0.transport.endpoints.contains(ref) }?.transport.meterSlot
+    }
+
+    func reconcilePeers(wanted: [String: Int32]) -> Bool {
+        var changed = false
+        for id in Array(peerSessions.keys) where wanted[id] == nil {
+            peerSessions.removeValue(forKey: id)?.transport.stop()
+            changed = true
+        }
+        retryAfter = retryAfter.filter { wanted[$0.key] != nil }
+        for (id, baseID) in wanted where peerSessions[id] == nil {
+            if let retry = retryAfter[id], retry > .now { continue }
+            guard let peer = discovered.first(where: { $0.id == id && $0.available }) else { continue }
+            let used = Set(peerSessions.values.map { $0.transport.meterSlot })
+            guard let slot = (1..<UInt32(RouterNetworkCapacity)).first(where: { !used.contains($0) }) else {
+                errorNotice = "The RTP-MIDI session limit was reached."
+                retryAfter[id] = Date.now.addingTimeInterval(5)
+                break
+            }
+            let token = UUID()
+            do {
+                let session = try RTPMIDITransport(name: "MIDI Sidecar", port: 0, baseID: baseID,
+                                                   meterSlot: slot, endpointName: peer.label,
+                                                   allowsIncoming: false) { [weak self] status, _ in
+                    Task { @MainActor in
+                        guard let self, var session = self.peerSessions[id], session.generation == token else { return }
+                        session.status = status
+                        session.failureSince = session.connected ? nil : session.failureSince ?? .now
+                        self.peerSessions[id] = session
+                        if status.hasPrefix("UDP send failed") || status == "Invitation declined" ||
+                            status.hasPrefix("Could not bind") {
+                            self.errorNotice = "\(peer.label): \(status)"
+                        }
+                    }
+                }
+                peerSessions[id] = PeerSession(transport: session, generation: token, address: peer.address,
+                                                failureSince: .now, status: "Connecting")
+                session.connect(address: peer.address, name: peer.label)
+                changed = true
+            } catch {
+                errorNotice = "\(peer.label): \(error.localizedDescription)"
+                retryAfter[id] = Date.now.addingTimeInterval(5)
+            }
+        }
+        return changed
+    }
 
     func startBrowsing() {
         guard browser == nil else { return }
@@ -61,7 +134,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         }
         browser.stateUpdateHandler = { [weak self] state in
             if case .failed = state {
-                MainActor.assumeIsolated { self?.status = "Bonjour browsing unavailable. Check Local Network permission." }
+                MainActor.assumeIsolated { self?.errorNotice = "Bonjour browsing unavailable. Check Local Network permission." }
             }
         }
         browser.start(queue: .main)
@@ -69,6 +142,12 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, let self else { return }
+                for (id, session) in self.peerSessions {
+                    if let failed = session.failureSince, Date.now.timeIntervalSince(failed) >= 90 {
+                        self.peerSessions[id]?.failureSince = .now
+                        session.transport.restart()
+                    }
+                }
                 for id in self.present.subtracting(self.resolving) {
                     guard let old = self.services[id] else { continue }
                     let refreshed = NetService(domain: old.domain, type: old.type, name: old.name)
@@ -83,7 +162,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         guard !active else { return }
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !label.isEmpty, label.utf8.count <= 63 else {
-            status = "Enter a session name up to 63 UTF-8 bytes."
+            errorNotice = "Enter a session name up to 63 UTF-8 bytes."
             return
         }
         let generation = UUID()
@@ -94,10 +173,8 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                     guard let self, self.generation == generation else { return }
                     self.status = status
                     self.connectedName = connectedName
-                    if status.hasPrefix("Connected") {
-                        self.failureSince = nil
-                    } else if self.selected != nil && self.failureSince == nil {
-                        self.failureSince = .now
+                    if status.hasPrefix("UDP send failed") || status.hasPrefix("Could not bind") {
+                        self.errorNotice = status
                     }
                 }
             }
@@ -111,50 +188,22 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
             advertised = advertisement
             advertisement.publish()
             startBrowsing()
-            retryTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(5))
-                    guard !Task.isCancelled, let self else { return }
-                    if let failed = self.failureSince, Date.now.timeIntervalSince(failed) >= 90 {
-                        self.restart()
-                    }
-                }
-            }
+
         } catch {
-            status = error.localizedDescription
+            errorNotice = error.localizedDescription
         }
     }
 
-    func connect(_ peer: Discovered) {
-        guard let transport else { return }
-        selected = peer
-        failureSince = .now
-        status = "Connecting to \(peer.label)…"
-        transport.connect(address: peer.address, name: peer.label)
-    }
-
-    func disconnect() {
-        selected = nil
-        connectedName = nil
-        failureSince = nil
-        transport?.disconnect()
-    }
-
     func restart() {
-        failureSince = selected == nil ? nil : .now
         status = "Restarting RTP-MIDI…"
         transport?.restart()
     }
 
     func stop() {
         generation = UUID()
-        retryTask?.cancel()
-        retryTask = nil
         advertised?.stop()
         advertised = nil
-        selected = nil
         connectedName = nil
-        failureSince = nil
         transport?.stop()
         transport = nil
         active = false
@@ -208,7 +257,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
 
     func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
         guard advertised === sender else { return }
-        status = "Could not advertise the session over Bonjour."
+        errorNotice = "Could not advertise the session over Bonjour."
     }
 
     func netServiceDidResolveAddress(_ sender: NetService) {
@@ -236,9 +285,10 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         } else {
             discovered.append(peer)
         }
-        if let current = selected, current.id == id {
-            if current.address != address { connect(peer) }
-            else { selected = peer }
+        if var current = peerSessions[id], current.address != address {
+            current.address = address
+            current.transport.connect(address: peer.address, name: peer.label)
+            peerSessions[id] = current
         }
     }
 

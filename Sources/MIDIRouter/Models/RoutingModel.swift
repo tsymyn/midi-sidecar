@@ -220,7 +220,6 @@ final class RoutingModel {
     private(set) var timingGraphs: [String: [TimingPoint]] = [:]
     private(set) var peerPositions: [String: CGPoint] = [:]
     private(set) var peerActivity: [String: [Bool: DeviceActivity]] = [:]
-    private var peerSince: UInt64 = 0
     private(set) var activity: [Int32: DeviceActivity] = [:]
     private(set) var now: UInt64 = 0
     private(set) var active: Set<Int32> = []
@@ -228,13 +227,11 @@ final class RoutingModel {
     private(set) var networkPacketsSent: UInt64 = 0
     private(set) var timings: [Int32: Timing] = [:]
     private(set) var status = ""
-    private(set) var routeNotice = ""
     private(set) var errors: UInt64 = 0
     private var virtualPorts: [String: VirtualPorts] = [:]
     private var virtualDevices: [VirtualDevice] = []
     private(set) var hiddenVirtualDevices: Set<String> = []
     private var outputSlots: [Int32: UInt32] = [:]
-    private var listenerPaused = false
     private var slots: [MIDIEndpointRef: UInt32] = [:]
     private var failures = 0
     private var missingSince: [Int32: UInt64] = [:]
@@ -257,6 +254,7 @@ final class RoutingModel {
         if let data = preferences.data(forKey: "virtualDevices") {
             virtualDevices = (try? JSONDecoder().decode([VirtualDevice].self, from: data)) ?? []
         }
+        migratePeerRoutes()
         let result = routerStart()
         running = result == 0
         if running {
@@ -291,18 +289,27 @@ final class RoutingModel {
             held.timing = previous.timing?.held
             return held
         }
-        var peerMeters: [Bool: DeviceActivity] = [:]
+        var peerMeters: [String: [Bool: DeviceActivity]] = [:]
         func sample(_ device: Endpoint, _ slot: UInt32) {
             let id = device.id
-            let belongsToBridge = device.deviceKey == "router-rtp"
-            let forPeer = belongsToBridge && network.selected != nil
-            let reading = routerReadMeter(slot, forPeer ? max(cutoff, peerSince) : cutoff)
+            let networkSlot = network.meterSlot(for: device.ref)
+            let reading: RouterMeter
+            if !device.input, let networkSlot {
+                reading = routerReadNetworkMeter(networkSlot, cutoff)
+            } else {
+                reading = routerReadMeter(slot, cutoff)
+            }
             let last = reading.last
-            if last == 0 || (forPeer && last < peerSince) { return }
+            if last == 0 { return }
             if isRecent(last) { recent.insert(id) }
             let old = meters[id]
-            let timing = device.ref == network.source ? routerReadNetworkArrival() : reading
-            let validTiming = timing.last > 0 && (!forPeer || timing.last >= peerSince)
+            let timing: RouterMeter
+            if device.input, let networkSlot {
+                timing = routerReadNetworkArrival(networkSlot)
+            } else {
+                timing = reading
+            }
+            let validTiming = timing.last > 0
             func signedMilliseconds(_ ticks: Int64) -> Double {
                 routerMilliseconds(ticks.magnitude) * (ticks < 0 ? -1 : 1)
             }
@@ -316,10 +323,8 @@ final class RoutingModel {
                                        latency: reading.latency == 0 ? old?.latency : routerMilliseconds(reading.latency),
                                        timing: validTiming ? point : nil,
                                        jitter: validTiming ? routerMilliseconds(timing.jitter) : nil)
-            if forPeer, var meter = meters[id] {
-                if meter.clock < peerSince { meter.clock = 0 }
-                if meter.cc < peerSince { meter.cc = 0 }
-                peerMeters[device.input] = meter
+            if let peer = NetworkSessions.peerID(device.deviceKey), let meter = meters[id] {
+                peerMeters[peer, default: [:]][device.input] = meter
             }
         }
         var recent: Set<Int32> = []
@@ -351,19 +356,18 @@ final class RoutingModel {
             timing.count = count
             newTimings[device.id] = timing
         }
-        if let destination = network.destination,
-           let device = endpoints.first(where: { $0.ref == destination }) {
-            var last: UInt64 = 0
-            var lists: UInt64 = 0
-            var sent: UInt64 = 0
-            routerNetworkActivity(&last, &lists, &sent)
-            counts[device.id] = lists
-            sample(device, UInt32(RouterCapacity))
-            if isRecent(last) { recent.insert(device.id) }
-            if networkPacketsSent != sent { networkPacketsSent = sent }
-        }
-        for device in endpoints where !device.input && device.ref != network.destination {
-            if let slot = outputSlots[device.id] { sample(device, UInt32(RouterCapacity) + slot) }
+        for device in endpoints where !device.input {
+            if let slot = network.meterSlot(for: device.ref) {
+                var last: UInt64 = 0
+                var lists: UInt64 = 0
+                var sent: UInt64 = 0
+                routerNetworkActivity(slot, &last, &lists, &sent)
+                counts[device.id] = lists
+                sample(device, 0)
+                if slot == 0, networkPacketsSent != sent { networkPacketsSent = sent }
+            } else if let slot = outputSlots[device.id] {
+                sample(device, UInt32(RouterCapacity) + slot)
+            }
         }
         var updatedPeers = peerActivity.mapValues { directions in
             directions.mapValues { previous in
@@ -372,7 +376,7 @@ final class RoutingModel {
                 return held
             }
         }
-        if let id = network.selected?.id, !peerMeters.isEmpty { updatedPeers[id] = peerMeters }
+        for (id, meters) in peerMeters { updatedPeers[id, default: [:]].merge(meters) { _, new in new } }
         if updatedPeers != peerActivity { peerActivity = updatedPeers }
         if activity != meters { activity = meters }
         updateTimingGraphs()
@@ -505,7 +509,8 @@ final class RoutingModel {
             missingSince[endpoint.id] = first
             lastDisappearance[endpoint.id] = first
             missingPorts.insert(endpoint.id)
-            if routerMilliseconds(time - first) < 1000 { found.append(endpoint) }
+            if routerMilliseconds(time - first) < 1000,
+               NetworkSessions.peerID(endpoint.deviceKey) == nil { found.append(endpoint) }
         }
         let actualOutputs = actual.filter { !$0.input }
         let outputIDs = Set(actualOutputs.map(\.id))
@@ -568,7 +573,7 @@ final class RoutingModel {
         if device != 0 { MIDIObjectGetStringProperty(device, kMIDIPropertyDriverOwner, &owner) }
         let driver = owner.map { ($0.takeRetainedValue() as String).lowercased() } ?? ""
         let kind: EndpointKind
-        if network.endpoints.contains(ref) {
+        if network.meterSlot(for: ref) != nil {
             kind = .network
         } else if ref == routerAppInput() {
             kind = .virtual
@@ -581,10 +586,13 @@ final class RoutingModel {
         }
         var deviceUID: Int32 = 0
         if device != 0 { MIDIObjectGetIntegerProperty(device, kMIDIPropertyUniqueID, &deviceUID) }
-        let isRouterNetwork = network.endpoints.contains(ref)
+        let peer = network.peerForEndpoint(ref)
+        let isRouterNetwork = network.endpoints.contains(ref) || peer != nil
         let key: String
         if ref == routerAppInput() {
             key = "router-app-input"
+        } else if let peer {
+            key = NetworkSessions.peerKey(peer)
         } else if isRouterNetwork {
             key = "router-rtp"
         } else if deviceUID != 0 {
@@ -598,55 +606,92 @@ final class RoutingModel {
             MIDIObjectGetStringProperty(object, kMIDIPropertyName, &value)
             return value.map { $0.takeRetainedValue() as String }.flatMap { $0.isEmpty ? nil : $0 }
         }
-        let deviceName = isRouterNetwork ? network.name : objectName(device) ?? displayName
+        let deviceName = peer != nil ? displayName : isRouterNetwork ? network.name : objectName(device) ?? displayName
         let portName = objectName(ref) ?? displayName
         return Endpoint(id: id, ref: ref, name: displayName, kind: kind, input: input,
                         deviceKey: key, deviceName: deviceName, portName: portName)
     }
 
-    var wiredPeerID: String? { graph.links.compactMap(\.peerID).first }
+    private func peerPorts(id: String, label: String, graph: inout RoutingGraph) -> [Node] {
+        let key = NetworkSessions.peerKey(id)
+        let existing = graph.nodes.filter { $0.deviceKey == key }
+        if existing.count == 2 { return existing }
+        let used = Set(graph.nodes.map(\.endpoint)).union(endpoints.map(\.id))
+        var base: Int32
+        if let port = existing.first {
+            base = port.input ? port.endpoint : port.endpoint - 1
+        } else {
+            repeat { base = .random(in: 0x5700_0000...0x57FF_FFFE) }
+            while used.contains(base) || used.contains(base + 1)
+        }
+        for input in [true, false] where !existing.contains(where: { $0.input == input }) {
+            graph.nodes.append(Node(endpoint: input ? base : base + 1, name: label, kind: .network,
+                                    input: input, position: .zero, deviceKey: key, deviceName: label))
+        }
+        return graph.nodes.filter { $0.deviceKey == key }
+    }
+
+    private func migratePeerRoutes() {
+        var next = graph
+        let original = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0) })
+        for index in next.links.indices {
+            guard let id = next.links[index].peerID else { continue }
+            for isSource in [true, false] {
+                let nodeID = isSource ? next.links[index].source : next.links[index].destination
+                guard let old = original[nodeID], old.deviceKey == "router-rtp" else { continue }
+                let ports = peerPorts(id: id, label: id.components(separatedBy: "._apple-midi").first ?? id, graph: &next)
+                guard let port = ports.first(where: { $0.input == isSource }) else { continue }
+                if isSource { next.links[index].source = port.id } else { next.links[index].destination = port.id }
+            }
+        }
+        guard next != graph else { return }
+        graph = next
+        if let data = try? JSONEncoder().encode(graph) { preferences.set(data, forKey: "routingGraph") }
+    }
+
+    var canvasPeers: [NetworkSessions.Discovered] {
+        let discovered = network.discovered
+        var known = Set(discovered.map(\.id))
+        let linked = Set(graph.links.flatMap { [$0.source, $0.destination] })
+        let offline = graph.nodes.compactMap { node -> NetworkSessions.Discovered? in
+            guard linked.contains(node.id), let id = NetworkSessions.peerID(node.deviceKey ?? ""),
+                  known.insert(id).inserted else { return nil }
+            return .offline(id: id, name: node.deviceName ?? node.name)
+        }
+        return discovered + offline
+    }
+
+    func isPeerWired(_ id: String) -> Bool {
+        let ports = Set(graph.nodes.filter { $0.deviceKey == NetworkSessions.peerKey(id) }.map(\.id))
+        return graph.links.contains { ports.contains($0.source) || ports.contains($0.destination) }
+    }
 
     func networkPort(input: Bool, for peer: NetworkSessions.Discovered) -> Node? {
-        guard peer.available else { return nil }
-        if let current = wiredPeerID, current != peer.id {
-            routeNotice = "Remove the existing peer’s cables before wiring another RTP-MIDI peer."
-            return nil
-        }
-        routeNotice = ""
-        listenerPaused = false
-        if !network.active { network.start() }
-        refreshEndpoints()
-        return graph.nodes.first { $0.deviceKey == "router-rtp" && $0.input == input && isOnline($0) }
+        var next = graph
+        let port = peerPorts(id: peer.id, label: peer.label, graph: &next).first { $0.input == input }
+        commit(next, undo: nil, label: "")
+        return port
     }
 
     func startNetwork() {
-        listenerPaused = false
         network.start()
         refreshEndpoints()
-        reconcilePeer()
     }
 
     func stopNetwork() {
-        listenerPaused = true
         network.stop()
         refreshEndpoints()
         applyRoutes()
     }
 
     private func reconcilePeer() {
-        guard !listenerPaused else { return }
-        if let id = wiredPeerID {
-            guard network.selected?.id != id, let peer = network.discovered.first(where: { $0.id == id && $0.available }) else { return }
-            if !network.active { network.start() }
-            guard network.active else { return }
-            if network.selected != nil { network.disconnect() }
-            peerSince = routerTicks()
-            network.connect(peer)
-            applyRoutes()
-        } else if network.selected != nil {
-            network.disconnect()
-            applyRoutes()
+        let linked = Set(graph.links.flatMap { [$0.source, $0.destination] })
+        var wanted: [String: Int32] = [:]
+        for port in graph.nodes where linked.contains(port.id) {
+            guard let key = port.deviceKey, let peer = NetworkSessions.peerID(key) else { continue }
+            wanted[peer] = port.input ? port.endpoint : port.endpoint - 1
         }
+        if network.reconcilePeers(wanted: wanted) { refreshEndpoints() }
     }
 
     var cards: [DeviceCard] { cards(in: graph) }
@@ -767,9 +812,9 @@ final class RoutingModel {
         guard let first = graph.nodes.first(where: { $0.id == a }),
               let second = graph.nodes.first(where: { $0.id == b }),
               first.input != second.input else { return }
-        let touchesBridge = first.deviceKey == "router-rtp" || second.deviceKey == "router-rtp"
-        guard !(first.deviceKey == "router-rtp" && second.deviceKey == "router-rtp") else { return }
-        let binding = touchesBridge ? peerID ?? wiredPeerID : nil
+        guard first.deviceKey == nil || first.deviceKey != second.deviceKey ||
+                (first.deviceKey != "router-rtp" && NetworkSessions.peerID(first.deviceKey ?? "") == nil) else { return }
+        let binding = peerID
         let source = first.input ? a : b
         let destination = first.input ? b : a
         guard !graph.links.contains(where: { $0.source == source && $0.destination == destination && $0.id != id }),
@@ -839,10 +884,6 @@ final class RoutingModel {
             guard let slot = slots[source.ref] else { continue }
             let routed = graph.links.compactMap { link -> (Link, RouterRoute)? in
                 let sourceNode = byID[link.source]
-                let targetNode = byID[link.destination]
-                if sourceNode?.deviceKey == "router-rtp" || targetNode?.deviceKey == "router-rtp" {
-                    guard link.peerID == network.selected?.id else { return nil }
-                }
                 guard !missingPorts.contains(source.id), sourceNode?.endpoint == source.id,
                       let target = byID[link.destination],
                       let output = endpoints.first(where: { !$0.input && $0.id == target.endpoint }),
