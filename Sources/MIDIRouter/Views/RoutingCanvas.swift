@@ -104,7 +104,8 @@ struct RoutingCanvas: View {
                         Button { changeZoom(by: 1.2, at: CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2)) } label: { Image(systemName: "plus") }
                             .help("Zoom in")
                         Button { fit(proxy.size) } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                            .help("Zoom to all").accessibilityLabel("Zoom to all")
+                            .keyboardShortcut("z", modifiers: .shift)
+                            .help("Zoom to all (Shift-Z)").accessibilityLabel("Zoom to all")
                     }.buttonStyle(.borderless)
                 }
                 .padding(8)
