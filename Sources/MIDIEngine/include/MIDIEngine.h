@@ -37,6 +37,9 @@ typedef struct {
     uint64_t cc;
     uint64_t latency;
     int64_t timingOffset;
+    int64_t timingMin;
+    int64_t timingMax;
+    uint64_t jitter;
 } RouterMeter;
 
 RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff);
@@ -45,3 +48,7 @@ void routerResetOutputMeter(unsigned slot);
 enum { PublishVirtualSource = 128 };
 OSStatus routerVirtualPorts(CFStringRef appInputName, CFStringRef appOutputName, int32_t baseID,
                             unsigned slot, MIDIEndpointRef *appInput, MIDIEndpointRef *appOutput);
+
+void routerRecordNetworkArrival(int64_t offset, uint64_t now);
+void routerResetNetworkArrival(void);
+RouterMeter routerReadNetworkArrival(void);

@@ -9,6 +9,9 @@ typedef struct {
     _Atomic uint64_t cc;
     _Atomic uint64_t latency;
     _Atomic int64_t timingOffset;
+    _Atomic int64_t timingMin;
+    _Atomic int64_t timingMax;
+    _Atomic uint64_t jitter;
 } Meter;
 
 typedef struct {
@@ -24,6 +27,7 @@ typedef struct {
 
 static Source sources[RouterCapacity];
 static Meter networkMeter;
+static Meter networkArrival;
 static Meter outputMeters[RouterCapacity];
 static const unsigned widths[16] = {1,1,1,2,2,4,1,1,2,2,2,3,3,4,4,4};
 
@@ -34,6 +38,26 @@ static void resetMeter(Meter *meter) {
     atomic_store_explicit(&meter->cc, 0, memory_order_relaxed);
     atomic_store_explicit(&meter->latency, 0, memory_order_relaxed);
     atomic_store_explicit(&meter->timingOffset, 0, memory_order_relaxed);
+    atomic_store_explicit(&meter->timingMin, INT64_MAX, memory_order_relaxed);
+    atomic_store_explicit(&meter->timingMax, INT64_MIN, memory_order_relaxed);
+    atomic_store_explicit(&meter->jitter, 0, memory_order_relaxed);
+}
+
+static void recordTiming(Meter *meter, int64_t offset, uint64_t now) {
+    int64_t previous = atomic_exchange_explicit(&meter->timingOffset, offset, memory_order_relaxed);
+    if (atomic_load_explicit(&meter->last, memory_order_relaxed)) {
+        double change = (double)offset - (double)previous;
+        if (change < 0) change = -change;
+        uint64_t old = atomic_load_explicit(&meter->jitter, memory_order_relaxed);
+        atomic_store_explicit(&meter->jitter, (uint64_t)((15.0 * old + change) / 16.0), memory_order_relaxed);
+    }
+    int64_t min = atomic_load_explicit(&meter->timingMin, memory_order_relaxed);
+    while (offset < min && !atomic_compare_exchange_weak_explicit(
+        &meter->timingMin, &min, offset, memory_order_relaxed, memory_order_relaxed)) {}
+    int64_t max = atomic_load_explicit(&meter->timingMax, memory_order_relaxed);
+    while (offset > max && !atomic_compare_exchange_weak_explicit(
+        &meter->timingMax, &max, offset, memory_order_relaxed, memory_order_relaxed)) {}
+    atomic_store_explicit(&meter->last, now, memory_order_release);
 }
 
 static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
@@ -66,8 +90,7 @@ static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
     bool early = timestamp > now;
     uint64_t difference = early ? timestamp - now : now - timestamp;
     int64_t offset = (int64_t)(difference > INT64_MAX ? INT64_MAX : difference);
-    atomic_store_explicit(&meter->timingOffset, !timestamp ? 0 : early ? -offset : offset, memory_order_relaxed);
-    atomic_store_explicit(&meter->last, now, memory_order_relaxed);
+    recordTiming(meter, !timestamp ? 0 : early ? -offset : offset, now);
     if (clock) atomic_store_explicit(&meter->clock, now, memory_order_relaxed);
     if (cc) atomic_store_explicit(&meter->cc, now, memory_order_relaxed);
 }
@@ -305,6 +328,23 @@ void routerNetworkMarkSent(uint64_t elapsed) {
 }
 
 
+static void readTiming(Meter *meter, RouterMeter *result) {
+    result->last = atomic_load_explicit(&meter->last, memory_order_acquire);
+    result->timingOffset = atomic_load_explicit(&meter->timingOffset, memory_order_relaxed);
+    result->timingMin = atomic_exchange_explicit(&meter->timingMin, INT64_MAX, memory_order_relaxed);
+    result->timingMax = atomic_exchange_explicit(&meter->timingMax, INT64_MIN, memory_order_relaxed);
+    result->jitter = atomic_load_explicit(&meter->jitter, memory_order_relaxed);
+}
+
+void routerRecordNetworkArrival(int64_t offset, uint64_t now) { recordTiming(&networkArrival, offset, now); }
+void routerResetNetworkArrival(void) { resetMeter(&networkArrival); }
+
+RouterMeter routerReadNetworkArrival(void) {
+    RouterMeter result = {0};
+    readTiming(&networkArrival, &result);
+    return result;
+}
+
 RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff) {
     Meter *meter;
     if (slot < RouterCapacity) meter = &sources[slot].meter;
@@ -315,10 +355,9 @@ RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff) {
         uint64_t stamp = atomic_load_explicit(&meter->channels[i], memory_order_relaxed);
         if (stamp != 0 && stamp >= cutoff) result.channels |= 1u << i;
     }
-    result.last = atomic_load_explicit(&meter->last, memory_order_relaxed);
+    readTiming(meter, &result);
     result.clock = atomic_load_explicit(&meter->clock, memory_order_relaxed);
     result.cc = atomic_load_explicit(&meter->cc, memory_order_relaxed);
-    result.timingOffset = atomic_load_explicit(&meter->timingOffset, memory_order_relaxed);
     result.latency = atomic_load_explicit(&meter->latency, memory_order_relaxed);
     return result;
 }
