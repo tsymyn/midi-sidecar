@@ -6,6 +6,8 @@ struct RoutingCanvas: View {
     @Environment(\.undoManager) private var undo
     @State private var origin: CGPoint = .zero
     @State private var zoom: CGFloat = 1
+    @State private var movingPeer: String?
+    @GestureState private var peerDrag: CGSize = .zero
     @State private var moving: String?
     @State private var movement: CGSize = .zero
     @State private var cable: Cable?
@@ -26,8 +28,10 @@ struct RoutingCanvas: View {
         let edge = max(544, devices.map { $0.rect.maxX }.max() ?? 0)
         let x = ((edge + 60) / DeviceCard.grid).rounded(.up) * DeviceCard.grid
         return model.network.discovered.enumerated().map { index, peer in
-            PeerCard(peer: peer, rect: CGRect(x: x, y: 48 + CGFloat(index) * 120,
-                                              width: 218, height: 96))
+            let initial = CGPoint(x: x + 109, y: 96 + CGFloat(index) * 120)
+            let position = model.peerPositions[peer.id] ?? initial
+            return PeerCard(peer: peer, rect: CGRect(x: position.x - 109, y: position.y - 48,
+                                                     width: 218, height: 96))
         }
     }
 
@@ -284,7 +288,13 @@ struct RoutingCanvas: View {
     }
 
     private func handle(_ peer: PeerCard, source: Bool) -> CGPoint {
-        screen(CGPoint(x: source ? peer.rect.maxX : peer.rect.minX, y: peer.rect.midY - 1))
+        peerPoint(CGPoint(x: source ? peer.rect.maxX : peer.rect.minX, y: peer.rect.midY - 1), for: peer)
+    }
+
+    private func peerPoint(_ point: CGPoint, for peer: PeerCard) -> CGPoint {
+        let translated = screen(point)
+        let displacement = movingPeer == peer.id ? peerDrag : .zero
+        return CGPoint(x: translated.x + displacement.width, y: translated.y + displacement.height)
     }
 
     private func hitNode(at point: CGPoint, source: Bool) -> Node? {
@@ -476,7 +486,17 @@ struct RoutingCanvas: View {
             .environment(\.colorScheme, .dark)
             .scaleEffect(zoom)
             .opacity(item.peer.available ? 1 : 0.48)
-            .position(screen(CGPoint(x: item.rect.midX, y: item.rect.midY)))
+            .position(peerPoint(CGPoint(x: item.rect.midX, y: item.rect.midY), for: item))
+            .gesture(DragGesture(coordinateSpace: .named("canvas"))
+                .updating($peerDrag) { value, displacement, _ in displacement = value.translation }
+                .onChanged { _ in movingPeer = item.id }
+                .onEnded { value in
+                    model.movePeer(item.id,
+                                   to: CGPoint(x: item.rect.midX + value.translation.width / zoom,
+                                               y: item.rect.midY + value.translation.height / zoom),
+                                   undo: undo)
+                    movingPeer = nil
+                })
             ForEach([false, true], id: \.self) { source in
                 let active = live && ports.contains { $0.input == source && model.active.contains($0.endpoint) }
                 grip(at: handle(item, source: source), tint: active ? .green : .cyan, radius: 5, arrow: true)

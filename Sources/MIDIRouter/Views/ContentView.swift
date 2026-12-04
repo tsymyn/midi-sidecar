@@ -29,6 +29,17 @@ struct ContentView: View {
                             if !model.diagnostics.status.isEmpty { Text(model.diagnostics.status).font(.caption) }
                         }.padding(14).frame(width: 285)
                     }
+                Spacer(minLength: 8)
+                HStack(spacing: 10) {
+                    key("Physical", color: EndpointKind.physical.tint)
+                    key("Virtual", color: EndpointKind.virtual.tint)
+                    key("Network port", color: EndpointKind.network.tint)
+                    key("Bonjour peer", color: .cyan)
+                }
+                .font(.caption)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Device colors")
                 Spacer()
                 if !model.routeNotice.isEmpty { Text(model.routeNotice).foregroundStyle(.orange).lineLimit(1) }
                 if !model.status.isEmpty { Text(model.status).foregroundStyle(.orange) }
@@ -51,6 +62,13 @@ struct ContentView: View {
                 try? await Task.sleep(for: .milliseconds(125))
                 if !Task.isCancelled { model.tick() }
             }
+        }
+    }
+
+    private func key(_ label: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label).foregroundStyle(.secondary)
         }
     }
 

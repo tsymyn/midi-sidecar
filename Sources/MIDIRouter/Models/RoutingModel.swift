@@ -196,6 +196,7 @@ final class RoutingModel {
     let diagnostics = Diagnostics()
     private(set) var graph: RoutingGraph
     private(set) var endpoints: [Endpoint] = []
+    private(set) var peerPositions: [String: CGPoint] = [:]
     private(set) var peerActivity: [String: [DeviceActivity]] = [:]
     private var peerSince: UInt64 = 0
     private(set) var activity: [Int32: DeviceActivity] = [:]
@@ -225,6 +226,9 @@ final class RoutingModel {
 
     init(preferences: UserDefaults = .standard) {
         self.preferences = preferences
+        if let data = preferences.data(forKey: "peerPositions") {
+            peerPositions = (try? JSONDecoder().decode([String: CGPoint].self, from: data)) ?? [:]
+        }
         let saved = preferences.data(forKey: "routingGraph")
         graph = saved.flatMap { try? JSONDecoder().decode(RoutingGraph.self, from: $0) } ?? RoutingGraph()
         hiddenVirtualDevices = Set(preferences.stringArray(forKey: "hiddenVirtualDevices") ?? [])
@@ -640,9 +644,27 @@ final class RoutingModel {
         commit(next, undo: undo, label: "Move Device")
     }
 
+    func movePeer(_ id: String, to position: CGPoint, undo: UndoManager?) {
+        var next = peerPositions
+        next[id] = CGPoint(x: snap(position.x), y: snap(position.y))
+        setPeerPositions(next, undo: undo, label: "Move Network Peer")
+    }
+
+    private func setPeerPositions(_ next: [String: CGPoint], undo: UndoManager?, label: String) {
+        guard next != peerPositions else { return }
+        let previous = peerPositions
+        undo?.registerUndo(withTarget: self) { [weak undo] model in
+            MainActor.assumeIsolated { model.setPeerPositions(previous, undo: undo, label: label) }
+        }
+        undo?.setActionName(label)
+        peerPositions = next
+        if let data = try? JSONEncoder().encode(next) { preferences.set(data, forKey: "peerPositions") }
+    }
+
     func cleanUp(byName: Bool, reset: Bool = false, undo: UndoManager?) {
         var next = graph
         if reset {
+            setPeerPositions([:], undo: undo, label: "Reset Canvas")
             next.links.removeAll()
             let online = Set(endpoints.map(\.id))
             next.nodes.removeAll { !online.contains($0.endpoint) }
