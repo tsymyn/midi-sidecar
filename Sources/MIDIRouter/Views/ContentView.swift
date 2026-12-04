@@ -1,4 +1,23 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private struct DiagnosticsDocument: FileDocument {
+    static let readableContentTypes: [UTType] = [.json]
+    var bytes: Data
+
+    init(bytes: Data) { self.bytes = bytes }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let bytes = configuration.file.regularFileContents else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.bytes = bytes
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: bytes)
+    }
+}
 
 struct ContentView: View {
     var model: RoutingModel
@@ -6,6 +25,10 @@ struct ContentView: View {
     @State private var selectedLink: UUID?
     @State private var showingNetwork = false
     @State private var showingDiagnostics = false
+    @State private var exportingDiagnostics = false
+    @State private var diagnosticsDocument: DiagnosticsDocument?
+    @State private var diagnosticsFilename = "MIDI-Sidecar-Diagnostics"
+    @State private var exportError = ""
     @State private var dismissedErrors: Set<String> = []
 
     var body: some View {
@@ -19,7 +42,18 @@ struct ContentView: View {
                 Button("Diagnostics", systemImage: "stethoscope") { showingDiagnostics.toggle() }
                     .popover(isPresented: $showingDiagnostics, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Remote Diagnostics").font(.headline)
+                            Text("Diagnostics").font(.headline)
+                            Button("Save Diagnostics…") {
+                                diagnosticsDocument = DiagnosticsDocument(bytes: model.diagnostics.snapshot(model))
+                                let stamp = Date.now.ISO8601Format().replacingOccurrences(of: ":", with: "-")
+                                diagnosticsFilename = "MIDI-Sidecar-Diagnostics-\(stamp)"
+                                showingDiagnostics = false
+                                exportingDiagnostics = true
+                            }
+                            Text("Save a snapshot locally or to a shared Drive folder.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Divider()
+                            Text("Remote Access").font(.subheadline.weight(.semibold))
                             Text("Read-only access through SSH using this Mac account.")
                                 .font(.caption).foregroundStyle(.secondary)
                             if model.diagnostics.enabled {
@@ -82,11 +116,17 @@ struct ContentView: View {
                 inspector(link).padding(12)
             }
         }
-
+        .fileExporter(isPresented: $exportingDiagnostics, document: diagnosticsDocument,
+                      contentType: .json, defaultFilename: diagnosticsFilename) { result in
+            switch result {
+            case .success: exportError = ""
+            case .failure(let error): exportError = "Could not save diagnostics. " + error.localizedDescription
+            }
+        }
     }
 
     private var currentErrors: [String] {
-        [model.status, model.network.errorNotice,
+        [model.status, model.network.errorNotice, exportError,
          model.errors > 0 ? "\(model.errors) Core MIDI send errors" : ""]
             .filter { !$0.isEmpty } + model.network.deliveryNotices.sorted(by: { $0.key < $1.key }).map(\.value)
     }
