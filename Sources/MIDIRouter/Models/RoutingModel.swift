@@ -695,6 +695,7 @@ final class RoutingModel {
             wanted[peer] = port.input ? port.endpoint : port.endpoint - 1
         }
         if network.reconcilePeers(wanted: wanted) { refreshEndpoints() }
+        network.connectPreparedPeers(subscribedSources: Set(slots.keys))
     }
 
     var cards: [DeviceCard] { cards(in: graph) }
