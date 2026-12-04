@@ -148,7 +148,7 @@ final class Diagnostics {
         }
         let peers: [[String: Any]] = model.network.discovered.map {
             ["id": $0.id, "name": $0.label, "available": $0.available, "intermittent": $0.unstable,
-             "sessionStatus": model.network.peerSessions[$0.id]?.status ?? "Not connected"]
+             "discoveryInterfaces": $0.interfaces, "sessionStatus": model.network.peerSessions[$0.id]?.status ?? "Not connected"]
         }
         let snapshot: [String: Any] = [
             "schema": 1, "app": "MIDI Sidecar", "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development",

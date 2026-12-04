@@ -9,7 +9,7 @@ You need macOS 14 or later and Xcode 16 or later with its command-line tools sel
 ```sh
 git clone https://github.com/tsymyn/midi-sidecar.git
 cd midi-sidecar
-git switch --detach v0.2.4
+git switch --detach v0.2.5
 ./script/build_and_run.sh
 ```
 

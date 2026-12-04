@@ -28,10 +28,10 @@ struct RoutingCanvas: View {
         let edge = max(544, devices.map { $0.rect.maxX }.max() ?? 0)
         let x = ((edge + 60) / DeviceCard.grid).rounded(.up) * DeviceCard.grid
         return model.canvasPeers.enumerated().map { index, peer in
-            let initial = CGPoint(x: x + 125, y: 120 + CGFloat(index) * 144)
+            let initial = CGPoint(x: x + 125, y: 120 + CGFloat(index) * 168)
             let position = model.peerPositions[peer.id] ?? initial
-            return PeerCard(peer: peer, rect: CGRect(x: position.x - 125, y: position.y - 60,
-                                                     width: 250, height: 120))
+            return PeerCard(peer: peer, rect: CGRect(x: position.x - 125, y: position.y - 68,
+                                                     width: 250, height: 136))
         }
     }
 
@@ -250,9 +250,13 @@ struct RoutingCanvas: View {
         let path = wire(a, b)
         let selected = selectedLink == link.id
         return ZStack {
+            if model.activeCables.contains(link.id) {
+                path.stroke(source.kind.tint.opacity(0.13), lineWidth: 12).allowsHitTesting(false)
+                path.stroke(source.kind.tint.opacity(0.30), lineWidth: 7).allowsHitTesting(false)
+            }
             path.stroke(selected ? Color.accentColor : source.kind.tint.opacity(0.75), lineWidth: selected ? 3 : 2)
             if let pulses = model.cablePulses[link.id], !pulses.isEmpty {
-                cableActivity(pulses, path: path, from: a, to: b, tint: source.kind.tint)
+                cableActivity(pulses, from: a, to: b, tint: source.kind.tint)
             }
             path.strokedPath(StrokeStyle(lineWidth: 14))
                 .fill(.clear)
@@ -268,24 +272,19 @@ struct RoutingCanvas: View {
         }
     }
 
-    private func cableActivity(_ pulses: [Date], path: Path, from a: CGPoint, to b: CGPoint, tint: Color) -> some View {
+    private func cableActivity(_ pulses: [Date], from a: CGPoint, to b: CGPoint, tint: Color) -> some View {
         let points = (0...24).map { point(CGFloat($0) / 24, from: a, to: b) }
         let distances = zip(points, points.dropFirst()).reduce(into: [CGFloat.zero]) { cumulative, segment in
             cumulative.append(cumulative.last! + hypot(segment.1.x - segment.0.x, segment.1.y - segment.0.y))
         }
         let length = distances.last ?? 0
-        let travelTime = max(0.06, TimeInterval(length / (zoom * 15 * DeviceCard.grid)) * 0.7)
+        let travelTime = max(0.06, TimeInterval(length / (zoom * 15 * DeviceCard.grid)) * (0.7 / 1.35))
         let active = pulses.last.map { model.cableAnimationTime.timeIntervalSince($0) < travelTime } ?? false
         return TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { frame in
             Canvas { context, _ in
                 guard active else { return }
                 let traveling = pulses.map { frame.date.timeIntervalSince($0) }
                     .filter { $0 >= 0 && $0 < travelTime }
-                guard let youngest = traveling.min() else { return }
-                let strength = 1 - 0.45 * youngest / travelTime
-                context.stroke(path, with: .color(tint.opacity(0.12 * strength)), lineWidth: 12)
-                context.stroke(path, with: .color(tint.opacity(0.24 * strength)), lineWidth: 7)
-                context.stroke(path, with: .color(tint.opacity(0.7 * strength)), lineWidth: 2.6)
                 for age in traveling {
                     let distance = CGFloat(age / travelTime) * length
                     guard let end = distances.firstIndex(where: { $0 > distance }) else { continue }
@@ -550,6 +549,13 @@ struct RoutingCanvas: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                let interfaces = item.peer.interfaces.joined(separator: " · ")
+                let networkLabel = interfaces.isEmpty ? "Discovery interface unavailable" : "Seen on " + interfaces
+                Text(networkLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(networkLabel)
             }
             .padding(12)
             .frame(width: item.rect.width, height: item.rect.height, alignment: .leading)

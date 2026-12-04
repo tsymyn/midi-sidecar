@@ -24,6 +24,7 @@ typedef struct {
     _Atomic unsigned revision;
     _Atomic uint64_t routes[RouterFanout];
     _Atomic uint64_t pulses[RouterFanout];
+    _Atomic uint64_t cableActivity[RouterFanout];
 } Source;
 
 static Source sources[RouterCapacity];
@@ -107,9 +108,10 @@ static MIDIClientRef client;
 static mach_timebase_info_data_t timebase;
 
 static OSStatus sendTracked(MIDIEndpointRef endpoint, const MIDIEventList *events,
-                            unsigned slot, uint64_t start, bool publish, unsigned *pulses) {
+                            unsigned slot, uint64_t start, bool publish, unsigned *pulses, bool *forwarded) {
     OSStatus status = publish ? MIDIReceivedEventList(endpoint, events) : MIDISendEventList(output, endpoint, events);
-    if (!status) {
+    if (!status && events->numPackets) {
+        *forwarded = true;
         Meter *meter = slot > 0 && slot <= RouterCapacity ? &outputMeters[slot - 1] : NULL;
         uint64_t now = mach_absolute_time();
         *pulses += observe(meter, events, now);
@@ -153,8 +155,9 @@ static void forward(const MIDIEventList *events, unsigned slot) {
         unsigned meter = (route >> 56) & 255;
         OSStatus status = noErr;
         unsigned pulses = 0;
+        bool forwarded = false;
         if (!flags && !transpose && !channel) {
-            status = sendTracked(endpoint, events, meter, start, publish, &pulses);
+            status = sendTracked(endpoint, events, meter, start, publish, &pulses, &forwarded);
             sent = true;
         } else {
             const MIDIEventPacket *packet = events->packet;
@@ -187,7 +190,7 @@ static void forward(const MIDIEventList *events, unsigned slot) {
                     MIDIEventPacket *next = MIDIEventListAdd(&filtered, sizeof filtered, tail,
                                                             packet->timeStamp, width, words);
                     if (!next) {
-                        OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish, &pulses);
+                        OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish, &pulses, &forwarded);
                         if (partial) status = partial;
                         sent = true;
                         tail = MIDIEventListInit(&filtered, events->protocol);
@@ -196,14 +199,16 @@ static void forward(const MIDIEventList *events, unsigned slot) {
                     tail = next;
                 }
                 if (filtered.numPackets) {
-                    OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish, &pulses);
+                    OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish, &pulses, &forwarded);
                     if (partial) status = partial;
                     sent = true;
                 }
             }
         }
-        if (pulses && revision == atomic_load_explicit(&source->revision, memory_order_relaxed))
-            atomic_fetch_add_explicit(&source->pulses[edge], pulses, memory_order_relaxed);
+        if (forwarded && revision == atomic_load_explicit(&source->revision, memory_order_relaxed)) {
+            atomic_store_explicit(&source->cableActivity[edge], start, memory_order_relaxed);
+            if (pulses) atomic_fetch_add_explicit(&source->pulses[edge], pulses, memory_order_relaxed);
+        }
         if (status) atomic_fetch_add_explicit(&source->errors, 1, memory_order_relaxed);
     }
     if (sent) {
@@ -261,6 +266,10 @@ void routerSetRoutes(unsigned slot, const RouterRoute *routes, unsigned count) {
         atomic_store(&source->routes[edge], packed);
     }
     atomic_fetch_add(&source->revision, 1);
+}
+
+uint64_t routerCableActivity(unsigned slot, unsigned edge) {
+    return atomic_load_explicit(&sources[slot].cableActivity[edge], memory_order_relaxed);
 }
 
 uint64_t routerCablePulses(unsigned slot, unsigned edge) {
