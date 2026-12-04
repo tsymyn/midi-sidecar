@@ -28,10 +28,10 @@ struct RoutingCanvas: View {
         let edge = max(544, devices.map { $0.rect.maxX }.max() ?? 0)
         let x = ((edge + 60) / DeviceCard.grid).rounded(.up) * DeviceCard.grid
         return model.network.discovered.enumerated().map { index, peer in
-            let initial = CGPoint(x: x + 109, y: 96 + CGFloat(index) * 120)
+            let initial = CGPoint(x: x + 109, y: 120 + CGFloat(index) * 168)
             let position = model.peerPositions[peer.id] ?? initial
-            return PeerCard(peer: peer, rect: CGRect(x: position.x - 109, y: position.y - 48,
-                                                     width: 218, height: 96))
+            return PeerCard(peer: peer, rect: CGRect(x: position.x - 109, y: position.y - 72,
+                                                     width: 218, height: 144))
         }
     }
 
@@ -206,7 +206,7 @@ struct RoutingCanvas: View {
     }
 
     private func portY(_ index: Int, in device: DeviceCard) -> CGFloat {
-        -device.height / 2 + 77 + CGFloat(index) * 24
+        -device.height / 2 + 74 + CGFloat(index) * 44
     }
 
     private func handle(_ node: Node) -> CGPoint {
@@ -216,7 +216,7 @@ struct RoutingCanvas: View {
         guard let device = devices.first(where: { $0.ports.contains(where: { $0.id == node.id }) }) else {
             return screen(node.position)
         }
-        let ports = node.input ? device.outputs : device.inputs
+        let ports = device.orderedPorts
         let index = ports.firstIndex(where: { $0.id == node.id }) ?? 0
         let point = center(device)
         return CGPoint(x: point.x + (node.input ? 1 : -1) * DeviceCard.width * zoom / 2,
@@ -288,7 +288,7 @@ struct RoutingCanvas: View {
     }
 
     private func handle(_ peer: PeerCard, source: Bool) -> CGPoint {
-        peerPoint(CGPoint(x: source ? peer.rect.maxX : peer.rect.minX, y: peer.rect.midY - 1), for: peer)
+        peerPoint(CGPoint(x: source ? peer.rect.maxX : peer.rect.minX, y: peer.rect.minY + (source ? 108 : 68)), for: peer)
     }
 
     private func peerPoint(_ point: CGPoint, for peer: PeerCard) -> CGPoint {
@@ -367,13 +367,13 @@ struct RoutingCanvas: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 9)
-                ForEach(Array(device.inputs.enumerated()), id: \.element.id) { index, port in
-                    portLabel(port, width: DeviceCard.width / 2 - 13)
-                        .position(x: DeviceCard.width / 4 + 5, y: device.height / 2 + portY(index, in: device))
-                }
-                ForEach(Array(device.outputs.enumerated()), id: \.element.id) { index, port in
-                    portLabel(port, width: DeviceCard.width / 2 - 13)
-                        .position(x: DeviceCard.width * 3 / 4 - 5, y: device.height / 2 + portY(index, in: device))
+                ForEach(Array(device.orderedPorts.enumerated()), id: \.element.id) { index, port in
+                    VStack(spacing: 3) {
+                        portLabel(port, width: DeviceCard.width - 24)
+                        channelRow(model.activity[port.endpoint])
+                    }
+                    .frame(width: DeviceCard.width - 24)
+                    .position(x: DeviceCard.width / 2, y: device.height / 2 + portY(index, in: device) + 8)
                 }
             }
             .frame(width: DeviceCard.width, height: device.height)
@@ -425,8 +425,6 @@ struct RoutingCanvas: View {
 
     private func meterRow(_ meters: [DeviceActivity]) -> some View {
         let recent = meters.filter { DeviceActivity.recent($0.last, now: model.now) }
-        let channels = recent.reduce(UInt16.zero) { $0 | $1.channels }
-        let numbers = (0..<16).filter { channels & (1 << $0) != 0 }.map { String($0 + 1) }
         let clock = meters.contains { DeviceActivity.recent($0.clock, now: model.now) }
         let cc = meters.contains { DeviceActivity.recent($0.cc, now: model.now) }
         let latency = meters.filter { $0.latency != nil }.max(by: { $0.last < $1.last })?.latency
@@ -434,8 +432,6 @@ struct RoutingCanvas: View {
             Image(systemName: recent.isEmpty ? "circle" : "circle.fill")
                 .foregroundStyle(recent.isEmpty ? Color.secondary : .green)
                 .help(recent.isEmpty ? "No MIDI seen in the last five minutes" : "MIDI seen in the last five minutes")
-            Text(numbers.isEmpty ? "Ch —" : "Ch " + numbers.joined(separator: ","))
-                .lineLimit(1).help("MIDI channels seen: " + numbers.joined(separator: ", "))
             Text("CLK").foregroundStyle(clock ? Color.cyan : .secondary)
                 .help("Timing Clock seen in the last five minutes")
             Text("CC").foregroundStyle(cc ? Color.yellow : .secondary)
@@ -452,12 +448,28 @@ struct RoutingCanvas: View {
         .foregroundStyle(.secondary)
     }
 
+    private func channelRow(_ meter: DeviceActivity?) -> some View {
+        let channels = DeviceActivity.recent(meter?.last ?? 0, now: model.now) ? (meter?.channels ?? 0) : 0
+        return HStack(spacing: 0) {
+            Text("Ch").padding(.trailing, 3)
+            ForEach(1...16, id: \.self) { channel in
+                let active = (channels & (1 << (channel - 1))) != 0
+                Text(channel, format: .number)
+                    .frame(maxWidth: .infinity)
+                    .foregroundStyle(active ? Color.green : Color.white.opacity(0.38))
+                    .accessibilityLabel("Channel \(channel), \(active ? "active in the last five minutes" : "idle")")
+            }
+        }
+        .font(.system(size: 9, weight: .medium, design: .monospaced))
+        .foregroundStyle(.secondary)
+    }
+
     private func peerView(_ item: PeerCard) -> some View {
         let wired = item.id == model.wiredPeerID
         let connected = wired && model.network.status.hasPrefix("Connected")
         let ports = wired ? model.graph.nodes.filter { $0.deviceKey == "router-rtp" } : []
         let live = ports.contains { model.active.contains($0.endpoint) }
-        let meters = model.peerActivity[item.id] ?? []
+        let meters = model.peerActivity[item.id] ?? [:]
         return ZStack {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
@@ -470,14 +482,20 @@ struct RoutingCanvas: View {
                     }
                 }
                 HStack {
-                    Text("In")
-                    Spacer()
                     Text(connected ? "Connected" : !item.peer.available ? "Offline" : wired ? "Connecting" : "Discovered")
                         .foregroundStyle(connected ? Color.green : .secondary)
                     Spacer()
-                    Text("Out")
-                }.font(.caption2).foregroundStyle(.secondary)
-                meterRow(meters)
+                    meterRow(Array(meters.values))
+                }.font(.caption2)
+                ForEach([false, true], id: \.self) { source in
+                    VStack(spacing: 3) {
+                        Text(source ? "Out" : "In").font(.caption2).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: source ? .trailing : .leading)
+                        channelRow(meters[source])
+                    }
+                    .frame(height: 35)
+                }
+
             }
             .padding(12)
             .frame(width: item.rect.width, height: item.rect.height, alignment: .leading)

@@ -48,7 +48,8 @@ struct DeviceCard: Identifiable {
     var position: CGPoint { ports[0].position }
     var inputs: [Node] { ports.filter { !$0.input } }
     var outputs: [Node] { ports.filter(\.input) }
-    var height: CGFloat { 92 + CGFloat(max(inputs.count, outputs.count)) * 24 }
+    var orderedPorts: [Node] { inputs + outputs }
+    var height: CGFloat { 74 + CGFloat(ports.count) * 44 }
     var rect: CGRect {
         CGRect(x: position.x - Self.width / 2, y: position.y - height / 2,
                width: Self.width, height: height)
@@ -197,7 +198,7 @@ final class RoutingModel {
     private(set) var graph: RoutingGraph
     private(set) var endpoints: [Endpoint] = []
     private(set) var peerPositions: [String: CGPoint] = [:]
-    private(set) var peerActivity: [String: [DeviceActivity]] = [:]
+    private(set) var peerActivity: [String: [Bool: DeviceActivity]] = [:]
     private var peerSince: UInt64 = 0
     private(set) var activity: [Int32: DeviceActivity] = [:]
     private(set) var now: UInt64 = 0
@@ -257,7 +258,7 @@ final class RoutingModel {
         let fiveMinutes = UInt64(300_000 / routerMilliseconds(1))
         let cutoff = now > fiveMinutes ? now - fiveMinutes : 0
         var meters = activity
-        var peerMeters: [DeviceActivity] = []
+        var peerMeters: [Bool: DeviceActivity] = [:]
         func sample(_ device: Endpoint, _ slot: UInt32) {
             let id = device.id
             let belongsToBridge = device.deviceKey == "router-rtp"
@@ -274,7 +275,7 @@ final class RoutingModel {
             if forPeer, var meter = meters[id] {
                 if meter.clock < peerSince { meter.clock = 0 }
                 if meter.cc < peerSince { meter.cc = 0 }
-                peerMeters.append(meter)
+                peerMeters[device.input] = meter
             }
         }
         var recent: Set<Int32> = []
