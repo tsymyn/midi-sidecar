@@ -543,6 +543,7 @@ final class RoutingModel {
                 continue
             }
             slots[device.ref] = slot
+            if let networkSlot = network.meterSlot(for: device.ref) { routerBindNetworkIngress(slot, networkSlot) }
             used.insert(slot)
             timings.removeValue(forKey: device.id)
         }

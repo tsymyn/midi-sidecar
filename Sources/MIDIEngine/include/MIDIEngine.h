@@ -75,3 +75,9 @@ typedef struct {
 
 void routerNetworkRecordFailure(unsigned slot, unsigned kind, int error);
 RouterNetworkDelivery routerNetworkDelivery(unsigned slot);
+
+enum { NetworkHandshake, NetworkFirstPacket, NetworkFirstEvent, NetworkFirstClock, NetworkFirstCoreMIDI, NetworkFirstCoreMIDIClock, NetworkIngressStageCount };
+void routerNetworkResetIngress(unsigned slot);
+void routerNetworkObserved(unsigned slot, unsigned stage);
+uint64_t routerNetworkFirstObserved(unsigned slot, unsigned stage);
+void routerBindNetworkIngress(unsigned sourceSlot, unsigned networkSlot);
