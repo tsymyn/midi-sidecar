@@ -15,6 +15,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         var available = true
         var unstable = false
         var interfaces: [String] = []
+        fileprivate var alternatives: [Data] = []
 
         static func offline(id: String, name: String) -> Self {
             Self(id: id, name: name, host: "", isLocal: false, address: Data(), available: false)
@@ -38,7 +39,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
     struct PeerSession {
         fileprivate var transport: RTPMIDITransport
         fileprivate var generation: UUID
-        fileprivate var address: Data
+        fileprivate var addresses: [Data]
         fileprivate var failureSince: Date?
         var status: String
         var connected: Bool { status.hasPrefix("Connected") }
@@ -47,6 +48,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
     private(set) var peerSessions: [String: PeerSession] = [:]
     private var retryAfter: [String: Date] = [:]
     private(set) var errorNotice = ""
+    private(set) var deliveryNotices: [String: String] = [:]
     var name = UserDefaults.standard.string(forKey: "networkSessionName") ?? "MIDI Router RTP"
     private var transport: RTPMIDITransport?
     private var advertised: NetService?
@@ -83,6 +85,41 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         return peerSessions.values.first { $0.transport.endpoints.contains(ref) }?.transport.meterSlot
     }
 
+    func sampleDelivery(now: UInt64) {
+        var notices: [String: String] = [:]
+        let sessions = peerSessions.map { id, session in
+            (id, discovered.first(where: { $0.id == id })?.label ?? id, session.transport.meterSlot)
+        }
+        for (id, label, slot) in sessions + (active ? [("listener", name, UInt32(0))] : []) {
+            let stats = routerNetworkDelivery(slot)
+            guard stats.lastLoss > 0 else { continue }
+            if stats.lastSent > stats.lastLoss, now > stats.lastLoss,
+               routerMilliseconds(now - stats.lastLoss) >= 2000 { continue }
+            if let existing = deliveryNotices[id] {
+                notices[id] = existing
+                continue
+            }
+            let reason: String
+            switch Int(stats.lastLossKind) {
+            case NetworkNoPeer: reason = "the peer was disconnected"
+            case NetworkQueueFull: reason = "the send queue filled up"
+            default: reason = "UDP rejected the send (" + String(cString: strerror(stats.midiError)) + ")"
+            }
+            notices[id] = "\(label): MIDI was dropped because \(reason)."
+        }
+        if deliveryNotices != notices { deliveryNotices = notices }
+    }
+
+    func deliverySnapshot(peerID: String? = nil) -> [String: Any]? {
+        let slot = peerID.flatMap { peerSessions[$0]?.transport.meterSlot } ?? (peerID == nil && active ? 0 : nil)
+        guard let slot else { return nil }
+        let stats = routerNetworkDelivery(slot)
+        return ["udpSent": stats.sent, "midiSendFailures": stats.midiFailures,
+                "controlSendFailures": stats.controlFailures, "droppedWhileDisconnected": stats.noPeerDrops,
+                "droppedWhileQueueFull": stats.queueDrops, "lastMIDIErrno": stats.midiError,
+                "lastControlErrno": stats.controlError]
+    }
+
     func reconcilePeers(wanted: [String: Int32]) -> Bool {
         var changed = false
         for id in Array(peerSessions.keys) where wanted[id] == nil {
@@ -109,15 +146,15 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                         session.status = status
                         session.failureSince = session.connected ? nil : session.failureSince ?? .now
                         self.peerSessions[id] = session
-                        if status.hasPrefix("UDP send failed") || status == "Invitation declined" ||
+                        if status == "Invitation declined" ||
                             status.hasPrefix("Could not bind") {
                             self.errorNotice = "\(peer.label): \(status)"
                         }
                     }
                 }
-                peerSessions[id] = PeerSession(transport: session, generation: token, address: peer.address,
+                peerSessions[id] = PeerSession(transport: session, generation: token, addresses: [peer.address] + peer.alternatives,
                                                 failureSince: .now, status: "Connecting")
-                session.connect(address: peer.address, name: peer.label)
+                session.connect(address: peer.address, alternatives: peer.alternatives, name: peer.label)
                 changed = true
             } catch {
                 errorNotice = "\(peer.label): \(error.localizedDescription)"
@@ -175,7 +212,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                     guard let self, self.generation == generation else { return }
                     self.status = status
                     self.connectedName = connectedName
-                    if status.hasPrefix("UDP send failed") || status.hasPrefix("Could not bind") {
+                    if status.hasPrefix("Could not bind") {
                         self.errorNotice = status
                     }
                 }
@@ -319,16 +356,18 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         let unstable = lostAt.removeValue(forKey: id).map { Date.now.timeIntervalSince($0) < 10 } ?? false
         var peer = Discovered(id: id, name: sender.name, host: host,
                               isLocal: Self.localAddresses().contains(ipv4), address: address,
-                              unstable: unstable, interfaces: discoveryInterfaces[id] ?? [])
+                              unstable: unstable, interfaces: discoveryInterfaces[id] ?? [],
+                              alternatives: addresses.filter { $0 != address })
         if let index = discovered.firstIndex(where: { $0.id == id }) {
             peer.unstable = peer.unstable || discovered[index].unstable
             discovered[index] = peer
         } else {
             discovered.append(peer)
         }
-        if var current = peerSessions[id], current.address != address {
-            current.address = address
-            current.transport.connect(address: peer.address, name: peer.label)
+        let candidates = [peer.address] + peer.alternatives
+        if var current = peerSessions[id], Set(current.addresses) != Set(candidates) {
+            current.addresses = candidates
+            current.transport.connect(address: peer.address, alternatives: peer.alternatives, name: peer.label)
             peerSessions[id] = current
         }
     }

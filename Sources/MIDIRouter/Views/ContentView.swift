@@ -87,8 +87,8 @@ struct ContentView: View {
 
     private var currentErrors: [String] {
         [model.status, model.network.errorNotice,
-         model.errors > 0 ? "\(model.errors) MIDI send errors" : ""]
-            .filter { !$0.isEmpty }
+         model.errors > 0 ? "\(model.errors) Core MIDI send errors" : ""]
+            .filter { !$0.isEmpty } + model.network.deliveryNotices.sorted(by: { $0.key < $1.key }).map(\.value)
     }
 
     private func key(_ label: String, color: Color) -> some View {
