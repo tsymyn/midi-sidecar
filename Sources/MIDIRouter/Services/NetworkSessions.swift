@@ -218,31 +218,44 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
 
     private static func interfaceLabel(_ interface: NWInterface) -> String {
         let name = interface.name
-        if name.hasPrefix("utun") || name.hasPrefix("tun") || name.hasPrefix("tap") {
-            return "Tunnel (\(name))"
+        if ["utun", "tun", "tap", "feth", "bridge"].contains(where: { name.hasPrefix($0) }) {
+            return "Virtual"
         }
-        if name.hasPrefix("feth") { return "Virtual (\(name))" }
         switch interface.type {
-        case .wifi: return "Wi-Fi (\(name))"
-        case .wiredEthernet: return "Ethernet (\(name))"
+        case .wifi: return "Wi-Fi"
+        case .wiredEthernet:
+            let speed = routerInterfaceLinkSpeed(UInt32(interface.index))
+            if speed >= 1_000_000_000 {
+                let gigabits = Double(speed) / 1_000_000_000
+                return gigabits.formatted(.number.precision(.fractionLength(0...2))) + "GbE"
+            }
+            if speed >= 1_000_000 { return "\(speed / 1_000_000)MbE" }
+            return "Ethernet"
         case .loopback: return "This Mac"
-        case .cellular: return "Cellular (\(name))"
-        case .other: return name
-        @unknown default: return name
+        case .cellular: return "Cellular"
+        case .other: return "Virtual"
+        @unknown default: return "Virtual"
         }
     }
 
     private func updateServices(_ results: Set<NWBrowser.Result>) {
         var found: [String: NetService] = [:]
         var interfacesByID: [String: Set<String>] = [:]
+        var labelsByInterface: [NWInterface: String] = [:]
+        func label(_ interface: NWInterface) -> String {
+            if let cached = labelsByInterface[interface] { return cached }
+            let value = Self.interfaceLabel(interface)
+            labelsByInterface[interface] = value
+            return value
+        }
         for result in results {
             guard case let .service(name, type, domain, interface) = result.endpoint else { continue }
             let normalizedType = type.hasSuffix(".") ? type : type + "."
             let service = NetService(domain: domain, type: normalizedType, name: name)
             let id = key(service)
             found[id] = service
-            interfacesByID[id, default: []].formUnion(result.interfaces.map(Self.interfaceLabel))
-            if let interface { interfacesByID[id, default: []].insert(Self.interfaceLabel(interface)) }
+            interfacesByID[id, default: []].formUnion(result.interfaces.map(label))
+            if let interface { interfacesByID[id, default: []].insert(label(interface)) }
         }
         let next = Set(found.keys)
         for id in present.subtracting(next) {

@@ -549,9 +549,8 @@ struct RoutingCanvas: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-                let interfaces = item.peer.interfaces.joined(separator: " · ")
-                let networkLabel = interfaces.isEmpty ? "Discovery interface unavailable" : "Seen on " + interfaces
-                Text(networkLabel)
+                let networkLabel = item.peer.isLocal ? "This Mac" : item.peer.interfaces.joined(separator: " · ")
+                Text(networkLabel.isEmpty ? " " : networkLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
