@@ -36,6 +36,7 @@ typedef struct {
     uint64_t clock;
     uint64_t cc;
     uint64_t latency;
+    int64_t timingOffset;
 } RouterMeter;
 
 RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff);

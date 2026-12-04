@@ -336,11 +336,11 @@ struct RoutingCanvas: View {
         let meters = device.ports.compactMap { model.activity[$0.endpoint] }
         let offline = device.ports.allSatisfy { !model.isOnline($0) }
         let unstable = device.ports.contains { model.unstablePorts.contains($0.endpoint) }
-        let series = times.max(by: { $0.samples.count < $1.samples.count })?.samples ?? []
+        let series = model.timingGraphs["device:" + device.id] ?? []
         return ZStack {
             ZStack(alignment: .top) {
                 RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.095))
-                sparkline(series, tint: tint).clipShape(RoundedRectangle(cornerRadius: 9))
+                timingGraph(series, tint: tint).clipShape(RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
                         Text(device.name).lineLimit(1).foregroundStyle(tint)
@@ -440,9 +440,9 @@ struct RoutingCanvas: View {
             Spacer(minLength: 0)
             if let latency {
                 Text(latency.formatted(.number.precision(.fractionLength(3))) + " ms")
-                    .help("Most recent local forwarding time")
+                    .help("Local forwarding time. Background shows MIDI timestamp offset from −500 ms (early) to +1500 ms (late).")
             } else {
-                Text("— ms").help("No local forwarding latency sample yet")
+                Text("— ms").help("No local forwarding latency sample yet. Background shows MIDI timestamp offset from −500 ms to +1500 ms.")
             }
         }
         .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -501,7 +501,11 @@ struct RoutingCanvas: View {
             }
             .padding(12)
             .frame(width: item.rect.width, height: item.rect.height, alignment: .leading)
-            .background(Color(red: 0.055, green: 0.115, blue: 0.18), in: RoundedRectangle(cornerRadius: 9))
+            .background {
+                RoundedRectangle(cornerRadius: 9).fill(Color(red: 0.055, green: 0.115, blue: 0.18))
+                timingGraph(model.timingGraphs["peer:" + item.id] ?? [], tint: .cyan)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
             .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.cyan.opacity(0.65)) }
             .environment(\.colorScheme, .dark)
             .scaleEffect(zoom)
@@ -527,23 +531,32 @@ struct RoutingCanvas: View {
         }
     }
 
-    private func sparkline(_ samples: [Timing.Sample], tint: Color) -> some View {
+    private func timingGraph(_ samples: [Double], tint: Color) -> some View {
         Canvas { context, size in
-            guard samples.count > 1 else { return }
-            let maximum = max(0.05, samples.map(\.average).max() ?? 0)
-            var line = Path()
-            for (index, sample) in samples.enumerated() {
-                let x = CGFloat(index) / CGFloat(samples.count - 1) * size.width
-                let y = size.height - 5 - (size.height * 0.7 * sample.average / maximum)
-                if index == 0 { line.move(to: CGPoint(x: x, y: y)) } else { line.addLine(to: CGPoint(x: x, y: y)) }
+            guard !samples.isEmpty else { return }
+            let top: CGFloat = 5
+            let plotHeight = max(1, size.height - 2 * top)
+            func y(_ sample: Double) -> CGFloat {
+                top + plotHeight * (1500 - min(1500, max(-500, sample))) / 2000
             }
-            var area = line
-            area.addLine(to: CGPoint(x: size.width, y: size.height))
-            area.addLine(to: CGPoint(x: 0, y: size.height))
-            area.closeSubpath()
-            context.fill(area, with: .color(tint.opacity(0.10)))
-            context.stroke(line, with: .color(tint.opacity(0.33)), lineWidth: 1.3)
-        }.allowsHitTesting(false)
+            let zero = y(0)
+            let tickWidth = size.width / CGFloat(RoutingModel.timingGraphCapacity - 1)
+            let points = samples.enumerated().map { CGPoint(x: CGFloat($0.offset) * tickWidth, y: y($0.element)) }
+            var baseline = Path()
+            baseline.move(to: CGPoint(x: 0, y: zero))
+            baseline.addLine(to: CGPoint(x: size.width, y: zero))
+            context.stroke(baseline, with: .color(tint.opacity(0.20)),
+                           style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+            var line = Path()
+            line.addLines(points)
+            context.stroke(line, with: .color(tint.opacity(0.55)), lineWidth: 1.5)
+            if let last = points.last {
+                let dot = CGRect(x: last.x - 2, y: last.y - 2, width: 4, height: 4)
+                context.fill(Path(ellipseIn: dot), with: .color(tint.opacity(0.8)))
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityLabel("MIDI timing offset, −500 to +1500 milliseconds")
     }
 
     private var bounds: CGRect {

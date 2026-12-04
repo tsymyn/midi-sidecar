@@ -8,6 +8,7 @@ typedef struct {
     _Atomic uint64_t clock;
     _Atomic uint64_t cc;
     _Atomic uint64_t latency;
+    _Atomic int64_t timingOffset;
 } Meter;
 
 typedef struct {
@@ -32,13 +33,17 @@ static void resetMeter(Meter *meter) {
     atomic_store_explicit(&meter->clock, 0, memory_order_relaxed);
     atomic_store_explicit(&meter->cc, 0, memory_order_relaxed);
     atomic_store_explicit(&meter->latency, 0, memory_order_relaxed);
+    atomic_store_explicit(&meter->timingOffset, 0, memory_order_relaxed);
 }
 
 static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
+    if (!events->numPackets) return;
+    uint64_t timestamp = 0;
     unsigned channels = 0;
     bool clock = false, cc = false;
     const MIDIEventPacket *packet = events->packet;
     for (unsigned p = 0; p < events->numPackets; p++, packet = MIDIEventPacketNext(packet)) {
+        timestamp = packet->timeStamp;
         for (unsigned i = 0; i < packet->wordCount;) {
             uint32_t word = packet->words[i];
             unsigned type = word >> 28;
@@ -57,6 +62,11 @@ static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
         atomic_store_explicit(&meter->channels[index], now, memory_order_relaxed);
         channels &= channels - 1;
     }
+    // Zero timestamps request immediate delivery.
+    bool early = timestamp > now;
+    uint64_t difference = early ? timestamp - now : now - timestamp;
+    int64_t offset = (int64_t)(difference > INT64_MAX ? INT64_MAX : difference);
+    atomic_store_explicit(&meter->timingOffset, !timestamp ? 0 : early ? -offset : offset, memory_order_relaxed);
     atomic_store_explicit(&meter->last, now, memory_order_relaxed);
     if (clock) atomic_store_explicit(&meter->clock, now, memory_order_relaxed);
     if (cc) atomic_store_explicit(&meter->cc, now, memory_order_relaxed);
@@ -308,6 +318,7 @@ RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff) {
     result.last = atomic_load_explicit(&meter->last, memory_order_relaxed);
     result.clock = atomic_load_explicit(&meter->clock, memory_order_relaxed);
     result.cc = atomic_load_explicit(&meter->cc, memory_order_relaxed);
+    result.timingOffset = atomic_load_explicit(&meter->timingOffset, memory_order_relaxed);
     result.latency = atomic_load_explicit(&meter->latency, memory_order_relaxed);
     return result;
 }
