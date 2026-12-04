@@ -56,7 +56,8 @@ final class RTPMIDITransport {
     private var stopped = false
     private var restarting = false
     private var peer: Peer?
-    private var target: (Address, String)?
+    private var unreachableAddress: Address?
+    private var target: (addresses: [Address], index: Int, label: String)?
     private var sequence = UInt16.random(in: .min ... .max)
     private var lastError = ""
     private let update: (String, String?) -> Void
@@ -95,15 +96,32 @@ final class RTPMIDITransport {
 
     var endpoints: [MIDIEndpointRef] { [source, destination] }
 
-    func connect(address: Data, name: String) {
-        guard address.count >= MemoryLayout<sockaddr_in>.size else { return }
-        let socket = address.withUnsafeBytes { $0.loadUnaligned(as: sockaddr_in.self) }
-        guard socket.sin_family == AF_INET, (1..<UInt16.max).contains(socket.sin_port.bigEndian) else { return }
+    func connect(address: Data, alternatives: [Data] = [], name: String) {
+        var addresses: [Address] = []
+        for data in [address] + alternatives {
+            guard data.count >= MemoryLayout<sockaddr_in>.size else { continue }
+            let socket = data.withUnsafeBytes { $0.loadUnaligned(as: sockaddr_in.self) }
+            guard socket.sin_family == AF_INET, (1..<UInt16.max).contains(socket.sin_port.bigEndian) else { continue }
+            let candidate = Address(socket)
+            if !addresses.contains(candidate) { addresses.append(candidate) }
+        }
+        guard !addresses.isEmpty else { return }
+        let candidates = addresses
         queue.async {
+            if let current = self.peer?.control, let index = candidates.firstIndex(of: current), self.target != nil {
+                self.target = (candidates, index, name)
+                return
+            }
             self.leave()
-            self.target = (Address(socket), name)
+            self.target = (candidates, 0, name)
             self.service()
         }
+    }
+
+    private func advanceAddress() {
+        guard var target, target.addresses.count > 1 else { return }
+        target.index = (target.index + 1) % target.addresses.count
+        self.target = target
     }
 
     func disconnect() {
@@ -207,11 +225,14 @@ final class RTPMIDITransport {
         let now = clock
         if let current = peer {
             let timeout: UInt64 = current.data == nil || current.ssrc == 0 ? 120_000 : 650_000
-            if now - current.lastSeen >= timeout { leave() }
+            if now - current.lastSeen >= timeout || unreachableAddress == current.control {
+                leave()
+                advanceAddress()
+            }
         }
-        if peer == nil, let (address, label) = target {
-            peer = Peer(control: address, ssrc: 0, token: .random(in: 1...UInt32.max),
-                        name: label, initiated: true, lastSeen: now)
+        if peer == nil, let target {
+            peer = Peer(control: target.addresses[target.index], ssrc: 0, token: .random(in: 1...UInt32.max),
+                        name: target.label, initiated: true, lastSeen: now)
         }
         guard let current = peer else {
             report("Listening on UDP \(port)")
@@ -235,11 +256,16 @@ final class RTPMIDITransport {
             sendCommand("BY", token: peer.token, to: peer.control, dataPort: false)
         }
         peer = nil
+        unreachableAddress = nil
     }
 
     @discardableResult
-    private func send(_ data: Data, to endpoint: Address, dataPort: Bool) -> Bool {
-        guard sockets.count == 2 else { return false }
+    private func send(_ data: Data, to endpoint: Address, dataPort: Bool, midi: Bool = false) -> Bool {
+        let failure = UInt32(midi ? NetworkMIDIFailure : NetworkControlFailure)
+        guard sockets.count == 2 else {
+            routerNetworkRecordFailure(meterSlot, failure, ENOTCONN)
+            return false
+        }
         let fd = sockets[dataPort ? 1 : 0]
         var address = endpoint.socketAddress
         let sent = data.withUnsafeBytes { bytes in
@@ -249,7 +275,16 @@ final class RTPMIDITransport {
                 }
             }
         }
-        if sent < 0 { report("UDP send failed (\(errno))") }
+        if sent != data.count {
+            let error = sent < 0 ? errno : EIO
+            routerNetworkRecordFailure(meterSlot, failure, error)
+            if let current = peer, current.initiated, target?.addresses.count ?? 0 > 1,
+               endpoint == current.control || endpoint == current.data ||
+                   (endpoint.ip == current.control.ip && endpoint.port == current.control.port + 1),
+               [ENETUNREACH, EHOSTUNREACH, ENETDOWN, EHOSTDOWN, EADDRNOTAVAIL].contains(error) {
+                unreachableAddress = current.control
+            }
+        }
         return sent == data.count
     }
 
@@ -356,13 +391,20 @@ final class RTPMIDITransport {
     }
 
     private func enqueue(word: UInt32, timestamp: UInt64) {
-        guard pending.wait(timeout: .now()) == .success else { return }
+        let status = UInt8(truncatingIfNeeded: word >> 16)
+        guard let length = Self.messageLength(status) else { return }
+        guard pending.wait(timeout: .now()) == .success else {
+            routerNetworkRecordFailure(meterSlot, UInt32(NetworkQueueFull), 0)
+            return
+        }
         let queued = routerTicks()
         queue.async {
             defer { self.pending.signal() }
-            guard let address = self.peer?.data else { return }
-            let status = UInt8(truncatingIfNeeded: word >> 16)
-            guard let length = Self.messageLength(status) else { return }
+            guard !self.stopped else { return }
+            guard let address = self.peer?.data else {
+                routerNetworkRecordFailure(self.meterSlot, UInt32(NetworkNoPeer), 0)
+                return
+            }
             var packet = Data([0x80, 0xE1])
             self.sequence &+= 1
             packet.appendBE(self.sequence)
@@ -375,7 +417,7 @@ final class RTPMIDITransport {
             packet.append(status)
             if length >= 2 { packet.append(UInt8(truncatingIfNeeded: word >> 8)) }
             if length == 3 { packet.append(UInt8(truncatingIfNeeded: word)) }
-            if self.send(packet, to: address, dataPort: true) {
+            if self.send(packet, to: address, dataPort: true, midi: true) {
                 routerNetworkMarkSent(self.meterSlot, routerTicks() - queued)
             }
         }

@@ -284,6 +284,7 @@ final class RoutingModel {
         self.now = now
         reconcilePeer()
         sampleCablePulses()
+        network.sampleDelivery(now: now)
         let fiveMinutes = UInt64(300_000 / routerMilliseconds(1))
         let cutoff = now > fiveMinutes ? now - fiveMinutes : 0
         var meters = activity.mapValues { previous in

@@ -58,3 +58,20 @@ RouterMeter routerReadNetworkArrival(unsigned slot);
 RouterMeter routerReadNetworkMeter(unsigned slot, uint64_t cutoff);
 
 uint64_t routerInterfaceLinkSpeed(unsigned index);
+
+enum { NetworkControlFailure, NetworkMIDIFailure, NetworkNoPeer, NetworkQueueFull };
+typedef struct {
+    uint64_t controlFailures;
+    uint64_t midiFailures;
+    uint64_t noPeerDrops;
+    uint64_t queueDrops;
+    uint64_t sent;
+    uint64_t lastLoss;
+    uint64_t lastSent;
+    int controlError;
+    int midiError;
+    unsigned lastLossKind;
+} RouterNetworkDelivery;
+
+void routerNetworkRecordFailure(unsigned slot, unsigned kind, int error);
+RouterNetworkDelivery routerNetworkDelivery(unsigned slot);

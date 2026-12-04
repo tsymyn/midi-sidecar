@@ -148,13 +148,15 @@ final class Diagnostics {
         }
         let peers: [[String: Any]] = model.network.discovered.map {
             ["id": $0.id, "name": $0.label, "available": $0.available, "intermittent": $0.unstable,
-             "discoveryInterfaces": $0.interfaces, "sessionStatus": model.network.peerSessions[$0.id]?.status ?? "Not connected"]
+             "discoveryInterfaces": $0.interfaces, "sessionStatus": model.network.peerSessions[$0.id]?.status ?? "Not connected",
+             "delivery": model.network.deliverySnapshot(peerID: $0.id).map { $0 as Any } ?? NSNull()]
         }
         let snapshot: [String: Any] = [
             "schema": 1, "app": "MIDI Sidecar", "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development",
             "at": Date.now.ISO8601Format(), "uptimeSeconds": ProcessInfo.processInfo.systemUptime - started,
             "coreMIDIStatus": model.status, "sendErrors": model.errors, "networkStatus": model.network.status,
-            "networkActive": model.network.active, "udpSent": model.networkPacketsSent, "ports": ports,
+            "networkActive": model.network.active, "udpSent": model.networkPacketsSent,
+            "listenerDelivery": model.network.deliverySnapshot().map { $0 as Any } ?? NSNull(), "ports": ports,
             "routes": routes, "peers": peers, "recentNetworkStatus": history
         ]
         return (try? JSONSerialization.data(withJSONObject: snapshot, options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)

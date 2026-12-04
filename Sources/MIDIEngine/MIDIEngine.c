@@ -103,6 +103,45 @@ static unsigned observe(Meter *meter, const MIDIEventList *events, uint64_t now)
 }
 static MIDIPortRef input, output;
 static _Atomic uint64_t networkLast[RouterNetworkCapacity], networkLists[RouterNetworkCapacity], networkSent[RouterNetworkCapacity];
+typedef struct {
+    _Atomic uint64_t failures[4];
+    _Atomic uint64_t lastLoss;
+    _Atomic uint64_t lastSent;
+    _Atomic int controlError;
+    _Atomic int midiError;
+    _Atomic unsigned lastLossKind;
+} Delivery;
+
+static Delivery deliveries[RouterNetworkCapacity];
+
+void routerNetworkRecordFailure(unsigned slot, unsigned kind, int error) {
+    Delivery *delivery = &deliveries[slot];
+    if (kind == NetworkControlFailure) {
+        atomic_store_explicit(&delivery->controlError, error, memory_order_relaxed);
+    } else {
+        if (kind == NetworkMIDIFailure) atomic_store_explicit(&delivery->midiError, error, memory_order_relaxed);
+        atomic_store_explicit(&delivery->lastLossKind, kind, memory_order_relaxed);
+        atomic_store_explicit(&delivery->lastLoss, mach_absolute_time(), memory_order_release);
+    }
+    atomic_fetch_add_explicit(&delivery->failures[kind], 1, memory_order_relaxed);
+}
+
+RouterNetworkDelivery routerNetworkDelivery(unsigned slot) {
+    Delivery *delivery = &deliveries[slot];
+    RouterNetworkDelivery result = {0};
+    result.lastLoss = atomic_load_explicit(&delivery->lastLoss, memory_order_acquire);
+    result.lastSent = atomic_load_explicit(&delivery->lastSent, memory_order_relaxed);
+    result.controlFailures = atomic_load_explicit(&delivery->failures[NetworkControlFailure], memory_order_relaxed);
+    result.midiFailures = atomic_load_explicit(&delivery->failures[NetworkMIDIFailure], memory_order_relaxed);
+    result.noPeerDrops = atomic_load_explicit(&delivery->failures[NetworkNoPeer], memory_order_relaxed);
+    result.queueDrops = atomic_load_explicit(&delivery->failures[NetworkQueueFull], memory_order_relaxed);
+    result.sent = atomic_load_explicit(&networkSent[slot], memory_order_relaxed);
+    result.controlError = atomic_load_explicit(&delivery->controlError, memory_order_relaxed);
+    result.midiError = atomic_load_explicit(&delivery->midiError, memory_order_relaxed);
+    result.lastLossKind = atomic_load_explicit(&delivery->lastLossKind, memory_order_relaxed);
+    return result;
+}
+
 static MIDIEndpointRef appInput;
 static MIDIClientRef client;
 static mach_timebase_info_data_t timebase;
@@ -296,6 +335,13 @@ OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, unsigned slot, MID
                             MIDIEndpointRef *destination,
                             void (^send)(uint32_t word, uint64_t timestamp)) {
     resetMeter(&networkMeters[slot]);
+    Delivery *delivery = &deliveries[slot];
+    for (unsigned kind = 0; kind < 4; kind++) atomic_store(&delivery->failures[kind], 0);
+    atomic_store(&delivery->lastLoss, 0);
+    atomic_store(&delivery->lastSent, 0);
+    atomic_store(&delivery->controlError, 0);
+    atomic_store(&delivery->midiError, 0);
+    atomic_store(&delivery->lastLossKind, 0);
     atomic_store_explicit(&networkLast[slot], 0, memory_order_relaxed);
     atomic_store_explicit(&networkLists[slot], 0, memory_order_relaxed);
     atomic_store_explicit(&networkSent[slot], 0, memory_order_relaxed);
@@ -347,6 +393,7 @@ void routerNetworkActivity(unsigned slot, uint64_t *last, uint64_t *lists, uint6
 }
 
 void routerNetworkMarkSent(unsigned slot, uint64_t elapsed) {
+    atomic_store_explicit(&deliveries[slot].lastSent, mach_absolute_time(), memory_order_relaxed);
     atomic_store_explicit(&networkMeters[slot].latency, elapsed ? elapsed : 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&networkSent[slot], 1, memory_order_relaxed);
 }
