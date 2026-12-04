@@ -17,6 +17,7 @@ typedef struct {
 
 void routerSetRoutes(unsigned slot, const RouterRoute *routes, unsigned count);
 uint64_t routerActivity(unsigned slot);
+uint64_t routerCablePulses(unsigned slot, unsigned edge);
 uint64_t routerTicks(void);
 double routerMilliseconds(uint64_t ticks);
 void routerRead(unsigned slot, uint64_t *total, uint64_t *count, uint64_t *errors);
