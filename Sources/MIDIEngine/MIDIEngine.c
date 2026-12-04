@@ -114,14 +114,30 @@ typedef struct {
 } Delivery;
 
 static _Atomic uint64_t ingress[RouterNetworkCapacity][NetworkIngressStageCount];
+static _Atomic uint64_t lastNetworkPacket[RouterNetworkCapacity];
+static _Atomic uint64_t lastNetworkCoreMIDI[RouterNetworkCapacity];
+
+uint64_t routerNetworkLastCoreMIDI(unsigned slot) {
+    return atomic_load_explicit(&lastNetworkCoreMIDI[slot], memory_order_relaxed);
+}
+
+uint64_t routerNetworkLastPacket(unsigned slot) {
+    return atomic_load_explicit(&lastNetworkPacket[slot], memory_order_relaxed);
+}
 
 void routerNetworkResetIngress(unsigned slot) {
+    atomic_store_explicit(&lastNetworkPacket[slot], 0, memory_order_relaxed);
+    atomic_store_explicit(&lastNetworkCoreMIDI[slot], 0, memory_order_relaxed);
     for (unsigned stage = 0; stage < NetworkIngressStageCount; stage++)
         atomic_store_explicit(&ingress[slot][stage], 0, memory_order_relaxed);
 }
 
 void routerNetworkObserved(unsigned slot, unsigned stage) {
     _Atomic uint64_t *stamp = &ingress[slot][stage];
+    if (stage == NetworkFirstPacket)
+        atomic_store_explicit(&lastNetworkPacket[slot], mach_absolute_time(), memory_order_relaxed);
+    if (stage == NetworkFirstCoreMIDI)
+        atomic_store_explicit(&lastNetworkCoreMIDI[slot], mach_absolute_time(), memory_order_relaxed);
     if (!atomic_load_explicit(stamp, memory_order_relaxed)) {
         uint64_t unset = 0;
         atomic_compare_exchange_strong_explicit(stamp, &unset, mach_absolute_time(),

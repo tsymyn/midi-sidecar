@@ -96,7 +96,7 @@ final class RTPMIDITransport {
 
     var endpoints: [MIDIEndpointRef] { [source, destination] }
 
-    func connect(address: Data, alternatives: [Data] = [], name: String) {
+    func connect(address: Data, alternatives: [Data] = [], name: String, force: Bool = false) {
         var addresses: [Address] = []
         for data in [address] + alternatives {
             guard data.count >= MemoryLayout<sockaddr_in>.size else { continue }
@@ -108,7 +108,7 @@ final class RTPMIDITransport {
         guard !addresses.isEmpty else { return }
         let candidates = addresses
         queue.async {
-            if let current = self.peer?.control, let index = candidates.firstIndex(of: current), self.target != nil {
+            if !force, let current = self.peer?.control, let index = candidates.firstIndex(of: current), self.target != nil {
                 self.target = (candidates, index, name)
                 return
             }
@@ -434,9 +434,9 @@ final class RTPMIDITransport {
     private func receiveMIDI(_ packet: Data) {
         guard packet.count >= 13, packet[0] == 0x80, packet[1] & 0x7F == 0x61,
               let current = peer, packet.integer(8, as: UInt32.self) == current.ssrc else { return }
-        routerNetworkObserved(meterSlot, UInt32(NetworkFirstPacket))
         let sequence: UInt16 = packet.integer(2)
         if let previous = current.receiveSequence, Int16(bitPattern: sequence &- previous) <= 0 { return }
+        routerNetworkObserved(meterSlot, UInt32(NetworkFirstPacket))
         peer?.receiveSequence = sequence
         peer?.lastSeen = clock
         let header = packet[12]

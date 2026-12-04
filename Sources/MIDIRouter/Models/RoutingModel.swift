@@ -296,14 +296,24 @@ final class RoutingModel {
         func sample(_ device: Endpoint, _ slot: UInt32) {
             let id = device.id
             let networkSlot = network.meterSlot(for: device.ref)
+            let peer = NetworkSessions.peerID(device.deviceKey)
+            let floor: UInt64
+            if let peer {
+                guard let activeFloor = network.activityFloor(for: peer) else {
+                    meters.removeValue(forKey: id)
+                    return
+                }
+                floor = activeFloor
+            } else { floor = 0 }
+            let channelCutoff = max(cutoff, floor)
             let reading: RouterMeter
             if !device.input, let networkSlot {
-                reading = routerReadNetworkMeter(networkSlot, cutoff)
+                reading = routerReadNetworkMeter(networkSlot, channelCutoff)
             } else {
-                reading = routerReadMeter(slot, cutoff)
+                reading = routerReadMeter(slot, channelCutoff)
             }
             let last = reading.last
-            if last == 0 { return }
+            guard last > 0, last >= floor else { meters.removeValue(forKey: id); return }
             if isRecent(last) { recent.insert(id) }
             let old = meters[id]
             let timing: RouterMeter
@@ -312,7 +322,7 @@ final class RoutingModel {
             } else {
                 timing = reading
             }
-            let validTiming = timing.last > 0
+            let validTiming = timing.last > 0 && timing.last >= floor
             func signedMilliseconds(_ ticks: Int64) -> Double {
                 routerMilliseconds(ticks.magnitude) * (ticks < 0 ? -1 : 1)
             }
@@ -320,13 +330,15 @@ final class RoutingModel {
             let point = TimingPoint(value: value,
                                     low: timing.timingMin == Int64.max ? value : signedMilliseconds(timing.timingMin),
                                     high: timing.timingMax == Int64.min ? value : signedMilliseconds(timing.timingMax))
-            meters[id] = DeviceActivity(last: last, clock: max(old?.clock ?? 0, reading.clock),
-                                       cc: max(old?.cc ?? 0, reading.cc),
+            let clock = max(old?.clock ?? 0, reading.clock)
+            let cc = max(old?.cc ?? 0, reading.cc)
+            meters[id] = DeviceActivity(last: last, clock: clock >= floor ? clock : 0,
+                                       cc: cc >= floor ? cc : 0,
                                        channels: reading.channels,
                                        latency: reading.latency == 0 ? old?.latency : routerMilliseconds(reading.latency),
                                        timing: validTiming ? point : nil,
                                        jitter: validTiming ? routerMilliseconds(timing.jitter) : nil)
-            if let peer = NetworkSessions.peerID(device.deviceKey), let meter = meters[id] {
+            if let peer, let meter = meters[id] {
                 peerMeters[peer, default: [:]][device.input] = meter
             }
         }
@@ -339,12 +351,8 @@ final class RoutingModel {
         var errorCount: UInt64 = 0
         for device in endpoints where device.input {
             guard let slot = slots[device.ref] else { continue }
-            let last = routerActivity(slot)
             counts[device.id] = routerInputLists(slot)
             sample(device, slot)
-            if isRecent(last) {
-                recent.insert(device.id)
-            }
             var total: UInt64 = 0
             var count: UInt64 = 0
             var failed: UInt64 = 0
@@ -372,15 +380,7 @@ final class RoutingModel {
                 sample(device, UInt32(RouterCapacity) + slot)
             }
         }
-        var updatedPeers = peerActivity.mapValues { directions in
-            directions.mapValues { previous in
-                var held = previous
-                held.timing = previous.timing?.held
-                return held
-            }
-        }
-        for (id, meters) in peerMeters { updatedPeers[id, default: [:]].merge(meters) { _, new in new } }
-        if updatedPeers != peerActivity { peerActivity = updatedPeers }
+        if peerMeters != peerActivity { peerActivity = peerMeters }
         if activity != meters { activity = meters }
         updateTimingGraphs()
         if received != counts { received = counts }

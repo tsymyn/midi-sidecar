@@ -42,6 +42,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         fileprivate var addresses: [Data]
         fileprivate var failureSince: Date?
         fileprivate var needsConnection: Bool
+        fileprivate var activityFloor: UInt64
         var status: String
         var connected: Bool { status.hasPrefix("Connected") }
     }
@@ -87,6 +88,14 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         return peerSessions.values.first { $0.transport.endpoints.contains(ref) }?.transport.meterSlot
     }
 
+    func activityFloor(for peerID: String) -> UInt64? {
+        guard let session = peerSessions[peerID], session.connected,
+              discovered.contains(where: { $0.id == peerID && $0.available }) else { return nil }
+        let handshake = routerNetworkFirstObserved(session.transport.meterSlot, UInt32(NetworkHandshake))
+        guard handshake > 0 else { return nil }
+        return max(handshake, session.activityFloor)
+    }
+
     func sampleDelivery(now: UInt64) {
         var notices: [String: String] = [:]
         var traffic: Set<String> = []
@@ -96,8 +105,8 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         for (id, label, slot) in sessions + (active ? [("listener", name, UInt32(0))] : []) {
             let stats = routerNetworkDelivery(slot)
             let connected = routerNetworkFirstObserved(slot, UInt32(NetworkHandshake))
-            if connected > 0, stats.lastSent >= connected ||
-                routerNetworkFirstObserved(slot, UInt32(NetworkFirstCoreMIDI)) >= connected {
+            if let floor = id == "listener" ? (connected > 0 ? connected : nil) : activityFloor(for: id),
+               stats.lastSent >= floor || routerNetworkLastCoreMIDI(slot) >= floor {
                 traffic.insert(id)
             }
             guard stats.lastLoss > 0 else { continue }
@@ -169,6 +178,9 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                                                    allowsIncoming: false) { [weak self] status, _ in
                     Task { @MainActor in
                         guard let self, var session = self.peerSessions[id], session.generation == token else { return }
+                        if session.connected && !status.hasPrefix("Connected") {
+                            session.activityFloor = routerTicks()
+                        }
                         session.status = status
                         session.failureSince = session.connected ? nil : session.failureSince ?? .now
                         self.peerSessions[id] = session
@@ -179,7 +191,8 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                     }
                 }
                 peerSessions[id] = PeerSession(transport: session, generation: token, addresses: [peer.address] + peer.alternatives,
-                                                failureSince: .now, needsConnection: true, status: "Connecting")
+                                                failureSince: .now, needsConnection: true, activityFloor: routerTicks(),
+                                                status: "Connecting")
                 changed = true
             } catch {
                 errorNotice = "\(peer.label): \(error.localizedDescription)"
@@ -342,6 +355,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                 guard !Task.isCancelled, let self else { return }
                 if let index = self.discovered.firstIndex(where: { $0.id == id }) {
                     self.discovered[index].available = false
+                    self.peerSessions[id]?.activityFloor = routerTicks()
                 }
                 self.missing.removeValue(forKey: id)
             }
@@ -384,7 +398,8 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                   data.count >= MemoryLayout<sockaddr_in>.size &&
                   data.withUnsafeBytes { $0.loadUnaligned(as: sockaddr_in.self).sin_family } == AF_INET
               }), let first = addresses.first else { return }
-        let prior = discovered.first(where: { $0.id == id })?.address
+        let previous = discovered.first(where: { $0.id == id })
+        let prior = previous?.address
         let address = prior.flatMap { addresses.contains($0) ? $0 : nil } ?? first
         var host = (sender.hostName ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
         if host.lowercased().hasSuffix(".local") { host.removeLast(6) }
@@ -402,12 +417,22 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
             discovered.append(peer)
         }
         let candidates = [peer.address] + peer.alternatives
-        if var current = peerSessions[id], Set(current.addresses) != Set(candidates) {
-            current.addresses = candidates
-            if !current.needsConnection {
-                current.transport.connect(address: peer.address, alternatives: peer.alternatives, name: peer.label)
+        if var current = peerSessions[id] {
+            let returned = previous?.available == false
+            let sawTrafficWhileMissing = routerNetworkLastPacket(current.transport.meterSlot) >= current.activityFloor
+            let reconnect = returned && !sawTrafficWhileMissing
+            if reconnect || Set(current.addresses) != Set(candidates) {
+                current.addresses = candidates
+                if reconnect {
+                    current.activityFloor = routerTicks()
+                    current.status = "Reconnecting"
+                }
+                if !current.needsConnection {
+                    current.transport.connect(address: peer.address, alternatives: peer.alternatives, name: peer.label,
+                                              force: reconnect)
+                }
+                peerSessions[id] = current
             }
-            peerSessions[id] = current
         }
     }
 
