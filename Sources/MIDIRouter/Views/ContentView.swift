@@ -57,12 +57,7 @@ struct ContentView: View {
                 inspector(link).padding(12)
             }
         }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(125))
-                if !Task.isCancelled { model.tick() }
-            }
-        }
+
     }
 
     private func key(_ label: String, color: Color) -> some View {

@@ -3,19 +3,19 @@ import SwiftUI
 
 @MainActor
 final class RouterAppDelegate: NSObject, NSApplicationDelegate {
-    static var confirmedWindowClose = false
+    static weak var routingWindow: NSWindow?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if Self.confirmedWindowClose {
-            Self.confirmedWindowClose = false
-            return .terminateNow
-        }
-        return confirmStop("Quit MIDI Sidecar?") ? .terminateNow : .terminateCancel
+        confirmStop("Quit MIDI Sidecar?") ? .terminateNow : .terminateCancel
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        Self.confirmedWindowClose
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag, let window = Self.routingWindow else { return true }
+        window.makeKeyAndOrderFront(nil)
+        return false
     }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
 @MainActor
@@ -36,16 +36,14 @@ struct CloseConfirmation: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window, window.delegate !== self else { return }
+            RouterAppDelegate.routingWindow = window
             previous = window.delegate
             window.delegate = self
         }
 
         func windowShouldClose(_ sender: NSWindow) -> Bool {
-            guard previous?.windowShouldClose?(sender) ?? true, confirmStop("Close MIDI Sidecar?") else {
-                return false
-            }
-            RouterAppDelegate.confirmedWindowClose = true
-            return true
+            sender.orderOut(nil)
+            return false
         }
 
         override func responds(to selector: Selector!) -> Bool {

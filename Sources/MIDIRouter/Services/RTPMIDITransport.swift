@@ -63,6 +63,7 @@ final class RTPMIDITransport {
     init(name: String, port: UInt16, update: @escaping (String, String?) -> Void) throws {
         self.name = name
         self.update = update
+        routerResetNetworkArrival()
         // Keep the same virtual endpoints during transport repair.
         let status = routerNetworkPorts(name as CFString, 0x4E4D5250, &source, &destination) { [weak self] word, timestamp in
             self?.enqueue(word: word, timestamp: timestamp)
@@ -224,6 +225,7 @@ final class RTPMIDITransport {
     }
 
     private func leave() {
+        routerResetNetworkArrival()
         if let peer, peer.ssrc != 0, sockets.count == 2 {
             sendCommand("BY", token: peer.token, to: peer.control, dataPort: false)
         }
@@ -338,6 +340,7 @@ final class RTPMIDITransport {
                   current.control == address || current.data == address,
                   command == "NO" || current.ssrc == ssrc else { return }
             peer = nil
+            routerResetNetworkArrival()
             report(command == "NO" ? "Invitation declined" : "Peer disconnected")
         default: break
         }
@@ -429,7 +432,11 @@ final class RTPMIDITransport {
                     index += 1
                 }
             }
-            let wait = max(0, min(600_000, base + delta))
+            let scheduled = base + delta
+            if current.clockOffset != nil {
+                routerRecordNetworkArrival(Int64(-Double(scheduled) * ticksPerUnit), hostTicks)
+            }
+            let wait = max(0, min(600_000, scheduled))
             routerNetworkReceive(source, word, hostTicks + UInt64(Double(wait) * ticksPerUnit))
             deltaNeeded = true
         }

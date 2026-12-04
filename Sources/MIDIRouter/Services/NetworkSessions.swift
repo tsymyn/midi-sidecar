@@ -46,6 +46,8 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
     private var connectedName: String?
     var peerLabel: String? { selected?.label ?? connectedName }
 
+    var source: MIDIEndpointRef? { transport?.endpoints.first }
+
     var destination: MIDIEndpointRef? { transport?.destination }
 
     var endpoints: Set<MIDIEndpointRef> { Set(transport?.endpoints ?? []) }

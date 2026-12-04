@@ -48,7 +48,7 @@ struct DeviceCard: Identifiable {
     var position: CGPoint { ports[0].position }
     var inputs: [Node] { ports.filter { !$0.input } }
     var outputs: [Node] { ports.filter(\.input) }
-    var height: CGFloat { 88 + CGFloat(max(inputs.count, outputs.count)) * 24 }
+    var height: CGFloat { 100 + CGFloat(max(inputs.count, outputs.count)) * 24 }
     var rect: CGRect {
         CGRect(x: position.x - Self.width / 2, y: position.y - height / 2,
                width: Self.width, height: height)
@@ -165,13 +165,22 @@ struct Timing {
     }
 }
 
+struct TimingPoint: Equatable {
+    var value: Double
+    var low: Double
+    var high: Double
+
+    var held: Self { Self(value: value, low: value, high: value) }
+}
+
 struct DeviceActivity: Equatable {
     var last: UInt64 = 0
     var clock: UInt64 = 0
     var cc: UInt64 = 0
     var channels: UInt16 = 0
     var latency: Double? = nil
-    var timingOffset: Double = 0
+    var timing: TimingPoint? = nil
+    var jitter: Double? = nil
 
     static func recent(_ stamp: UInt64, now: UInt64) -> Bool {
         stamp > 0 && stamp <= now && routerMilliseconds(now - stamp) <= 300_000
@@ -197,9 +206,8 @@ final class RoutingModel {
     let diagnostics = Diagnostics()
     private(set) var graph: RoutingGraph
     private(set) var endpoints: [Endpoint] = []
-    static let timingGraphCapacity = 60
-    private(set) var timingGraphs: [String: [Double]] = [:]
-    private var lastGraphSample: UInt64 = 0
+    static let timingGraphCapacity = 120
+    private(set) var timingGraphs: [String: [TimingPoint]] = [:]
     private(set) var peerPositions: [String: CGPoint] = [:]
     private(set) var peerActivity: [String: [Bool: DeviceActivity]] = [:]
     private var peerSince: UInt64 = 0
@@ -245,6 +253,13 @@ final class RoutingModel {
             for device in virtualDevices { _ = openVirtualDevice(device) }
             refreshEndpoints()
             network.startBrowsing()
+            Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled, let self else { return }
+                    self.tick()
+                }
+            }
         } else {
             status = "Core MIDI error \(result)"
         }
@@ -254,13 +269,17 @@ final class RoutingModel {
         guard running else { return }
         diagnostics.record(network.status)
         ticks += 1
-        if ticks % 8 == 0 { refreshEndpoints() }
+        if ticks % 10 == 0 { refreshEndpoints() }
         let now = routerTicks()
         self.now = now
         reconcilePeer()
         let fiveMinutes = UInt64(300_000 / routerMilliseconds(1))
         let cutoff = now > fiveMinutes ? now - fiveMinutes : 0
-        var meters = activity
+        var meters = activity.mapValues { previous in
+            var held = previous
+            held.timing = previous.timing?.held
+            return held
+        }
         var peerMeters: [Bool: DeviceActivity] = [:]
         func sample(_ device: Endpoint, _ slot: UInt32) {
             let id = device.id
@@ -271,12 +290,21 @@ final class RoutingModel {
             if last == 0 || (forPeer && last < peerSince) { return }
             if isRecent(last) { recent.insert(id) }
             let old = meters[id]
+            let timing = device.ref == network.source ? routerReadNetworkArrival() : reading
+            let validTiming = timing.last > 0 && (!forPeer || timing.last >= peerSince)
+            func signedMilliseconds(_ ticks: Int64) -> Double {
+                routerMilliseconds(ticks.magnitude) * (ticks < 0 ? -1 : 1)
+            }
+            let value = signedMilliseconds(timing.timingOffset)
+            let point = TimingPoint(value: value,
+                                    low: timing.timingMin == Int64.max ? value : signedMilliseconds(timing.timingMin),
+                                    high: timing.timingMax == Int64.min ? value : signedMilliseconds(timing.timingMax))
             meters[id] = DeviceActivity(last: last, clock: max(old?.clock ?? 0, reading.clock),
                                        cc: max(old?.cc ?? 0, reading.cc),
                                        channels: reading.channels,
                                        latency: reading.latency == 0 ? old?.latency : routerMilliseconds(reading.latency),
-                                       timingOffset: routerMilliseconds(reading.timingOffset.magnitude) *
-                                           (reading.timingOffset < 0 ? -1 : 1))
+                                       timing: validTiming ? point : nil,
+                                       jitter: validTiming ? routerMilliseconds(timing.jitter) : nil)
             if forPeer, var meter = meters[id] {
                 if meter.clock < peerSince { meter.clock = 0 }
                 if meter.cc < peerSince { meter.cc = 0 }
@@ -326,14 +354,17 @@ final class RoutingModel {
         for device in endpoints where !device.input && device.ref != network.destination {
             if let slot = outputSlots[device.id] { sample(device, UInt32(RouterCapacity) + slot) }
         }
-        if let id = network.selected?.id, !peerMeters.isEmpty, peerActivity[id] != peerMeters {
-            peerActivity[id] = peerMeters
+        var updatedPeers = peerActivity.mapValues { directions in
+            directions.mapValues { previous in
+                var held = previous
+                held.timing = previous.timing?.held
+                return held
+            }
         }
+        if let id = network.selected?.id, !peerMeters.isEmpty { updatedPeers[id] = peerMeters }
+        if updatedPeers != peerActivity { peerActivity = updatedPeers }
         if activity != meters { activity = meters }
-        if routerMilliseconds(now - lastGraphSample) >= 1000 {
-            lastGraphSample = now
-            updateTimingGraphs()
-        }
+        updateTimingGraphs()
         if received != counts { received = counts }
         if active != recent { active = recent }
         timings = newTimings
@@ -344,12 +375,16 @@ final class RoutingModel {
         let local = cards.map { card in
             ("device:" + card.id, card.ports.compactMap { activity[$0.endpoint] })
         }
-        let remote = peerActivity.map { ("peer:" + $0.key, Array($0.value.values)) }
-        var graphs: [String: [Double]] = [:]
+        let remote = peerActivity.map { ("peer:" + $0.key, [$0.value[true]].compactMap { $0 }) }
+        var graphs: [String: [TimingPoint]] = [:]
         for (key, meters) in local + remote {
-            guard let newest = meters.max(by: { $0.last < $1.last }) else { continue }
             var history = timingGraphs[key] ?? []
-            history.append(newest.timingOffset)
+            let valid = meters.filter { $0.timing != nil }
+            let latest = valid.max(by: { $0.last < $1.last })?.timing
+            guard var point = latest ?? history.last?.held else { continue }
+            if let low = valid.compactMap({ $0.timing?.low }).min() { point.low = min(point.low, low) }
+            if let high = valid.compactMap({ $0.timing?.high }).max() { point.high = max(point.high, high) }
+            history.append(point)
             if history.count > Self.timingGraphCapacity { history.removeFirst() }
             graphs[key] = history
         }
