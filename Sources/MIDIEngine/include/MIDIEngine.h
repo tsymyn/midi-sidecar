@@ -56,3 +56,5 @@ void routerResetNetworkArrival(unsigned slot);
 RouterMeter routerReadNetworkArrival(unsigned slot);
 
 RouterMeter routerReadNetworkMeter(unsigned slot, uint64_t cutoff);
+
+uint64_t routerInterfaceLinkSpeed(unsigned index);
