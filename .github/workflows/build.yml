@@ -1,0 +1,21 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect toolchain
+        run: swift --version
+      - name: Build release
+        run: swift build --configuration release
+      - name: Check shell scripts
+        run: bash -n script/build_and_run.sh && bash -n script/sidecar-diagnostics

@@ -1,0 +1,341 @@
+#include "MIDIEngine.h"
+#include <mach/mach_time.h>
+#include <stdatomic.h>
+
+typedef struct {
+    _Atomic uint64_t channels[16];
+    _Atomic uint64_t last;
+    _Atomic uint64_t clock;
+    _Atomic uint64_t cc;
+    _Atomic uint64_t latency;
+} Meter;
+
+typedef struct {
+    Meter meter;
+    _Atomic uint64_t activity;
+    _Atomic uint64_t inputLists;
+    _Atomic uint64_t total;
+    _Atomic uint64_t count;
+    _Atomic uint64_t errors;
+    _Atomic unsigned revision;
+    _Atomic uint64_t routes[RouterFanout];
+} Source;
+
+static Source sources[RouterCapacity];
+static Meter networkMeter;
+static Meter outputMeters[RouterCapacity];
+static const unsigned widths[16] = {1,1,1,2,2,4,1,1,2,2,2,3,3,4,4,4};
+
+static void resetMeter(Meter *meter) {
+    atomic_store_explicit(&meter->last, 0, memory_order_relaxed);
+    for (unsigned i = 0; i < 16; i++) atomic_store_explicit(&meter->channels[i], 0, memory_order_relaxed);
+    atomic_store_explicit(&meter->clock, 0, memory_order_relaxed);
+    atomic_store_explicit(&meter->cc, 0, memory_order_relaxed);
+    atomic_store_explicit(&meter->latency, 0, memory_order_relaxed);
+}
+
+static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
+    unsigned channels = 0;
+    bool clock = false, cc = false;
+    const MIDIEventPacket *packet = events->packet;
+    for (unsigned p = 0; p < events->numPackets; p++, packet = MIDIEventPacketNext(packet)) {
+        for (unsigned i = 0; i < packet->wordCount;) {
+            uint32_t word = packet->words[i];
+            unsigned type = word >> 28;
+            unsigned status = (word >> 16) & 255;
+            if (type == 2 || type == 4) {
+                channels |= 1u << (status & 15);
+                cc |= (status >> 4) == 11;
+            } else if (type == 1 && status == 0xF8) {
+                clock = true;
+            }
+            i += widths[type];
+        }
+    }
+    while (channels) {
+        unsigned index = __builtin_ctz(channels);
+        atomic_store_explicit(&meter->channels[index], now, memory_order_relaxed);
+        channels &= channels - 1;
+    }
+    atomic_store_explicit(&meter->last, now, memory_order_relaxed);
+    if (clock) atomic_store_explicit(&meter->clock, now, memory_order_relaxed);
+    if (cc) atomic_store_explicit(&meter->cc, now, memory_order_relaxed);
+}
+static MIDIPortRef input, output;
+static _Atomic uint64_t networkLast, networkLists, networkSent;
+static MIDIEndpointRef appInput;
+static MIDIClientRef client;
+static mach_timebase_info_data_t timebase;
+
+static OSStatus sendTracked(MIDIEndpointRef endpoint, const MIDIEventList *events,
+                            unsigned slot, uint64_t start, bool publish) {
+    OSStatus status = publish ? MIDIReceivedEventList(endpoint, events) : MIDISendEventList(output, endpoint, events);
+    if (!status && slot > 0 && slot <= RouterCapacity) {
+        Meter *meter = &outputMeters[slot - 1];
+        uint64_t now = mach_absolute_time();
+        observe(meter, events, now);
+        atomic_store_explicit(&meter->latency, now > start ? now - start : 1, memory_order_relaxed);
+    }
+    return status;
+}
+
+static void forward(const MIDIEventList *events, unsigned slot) {
+    Source *source = &sources[slot];
+    uint64_t start = mach_absolute_time();
+    if (!events->numPackets) return;
+    atomic_store_explicit(&source->activity, start, memory_order_relaxed);
+    atomic_fetch_add_explicit(&source->inputLists, 1, memory_order_relaxed);
+    observe(&source->meter, events, start);
+    uint64_t routes[RouterFanout];
+    // Pick up a complete routing edit before sending to any destination.
+    bool ready = false;
+    for (unsigned attempt = 0; attempt < 3 && !ready; attempt++) {
+        unsigned revision = atomic_load(&source->revision);
+        if (revision & 1) continue;
+        for (unsigned edge = 0; edge < RouterFanout; edge++)
+            routes[edge] = atomic_load(&source->routes[edge]);
+        ready = revision == atomic_load(&source->revision);
+    }
+    if (!ready) {
+        atomic_fetch_add_explicit(&source->errors, 1, memory_order_relaxed);
+        return;
+    }
+    bool sent = false;
+    for (unsigned edge = 0; edge < RouterFanout; edge++) {
+        uint64_t route = routes[edge];
+        MIDIEndpointRef endpoint = (MIDIEndpointRef)route;
+        if (!endpoint) continue;
+        unsigned flags = (route >> 32) & 255;
+        bool publish = (flags & PublishVirtualSource) != 0;
+        flags &= ~PublishVirtualSource;
+        int transpose = (int8_t)(route >> 40);
+        unsigned channel = (route >> 48) & 255;
+        unsigned meter = (route >> 56) & 255;
+        OSStatus status = noErr;
+        if (!flags && !transpose && !channel) {
+            status = sendTracked(endpoint, events, meter, start, publish);
+            sent = true;
+        } else {
+            const MIDIEventPacket *packet = events->packet;
+            for (unsigned p = 0; p < events->numPackets; p++, packet = MIDIEventPacketNext(packet)) {
+                MIDIEventList filtered;
+                MIDIEventPacket *tail = MIDIEventListInit(&filtered, events->protocol);
+                for (unsigned i = 0; i < packet->wordCount;) {
+                    uint32_t words[4];
+                    words[0] = packet->words[i];
+                    unsigned type = words[0] >> 28;
+                    unsigned width = widths[type];
+                    if (width > packet->wordCount - i) break;
+                    for (unsigned w = 1; w < width; w++) words[w] = packet->words[i + w];
+                    i += width;
+                    unsigned statusByte = (words[0] >> 16) & 255;
+                    unsigned command = statusByte >> 4;
+                    bool voice = type == 2 || type == 4;
+                    bool cc = voice && command == 11;
+                    bool timing = type == 1 && (statusByte == 0xF1 || statusByte == 0xF2 ||
+                        statusByte == 0xF8 || statusByte == 0xFA || statusByte == 0xFB || statusByte == 0xFC);
+                    if (((flags & CCOnly) && !cc) || ((flags & DropTime) && timing) ||
+                        ((flags & DropControl) && cc)) continue;
+                    if (voice && channel)
+                        words[0] = (words[0] & ~0x000F0000u) | ((channel - 1) << 16);
+                    if (voice && (command == 8 || command == 9 || command == 10) && transpose) {
+                        int note = ((words[0] >> 8) & 127) + transpose;
+                        if (note < 0 || note > 127) continue;
+                        words[0] = (words[0] & ~0x00007F00u) | ((unsigned)note << 8);
+                    }
+                    MIDIEventPacket *next = MIDIEventListAdd(&filtered, sizeof filtered, tail,
+                                                            packet->timeStamp, width, words);
+                    if (!next) {
+                        OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish);
+                        if (partial) status = partial;
+                        sent = true;
+                        tail = MIDIEventListInit(&filtered, events->protocol);
+                        next = MIDIEventListAdd(&filtered, sizeof filtered, tail, packet->timeStamp, width, words);
+                    }
+                    tail = next;
+                }
+                if (filtered.numPackets) {
+                    OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish);
+                    if (partial) status = partial;
+                    sent = true;
+                }
+            }
+        }
+        if (status) atomic_fetch_add_explicit(&source->errors, 1, memory_order_relaxed);
+    }
+    if (sent) {
+        uint64_t elapsed = mach_absolute_time() - start;
+        atomic_store_explicit(&source->meter.latency, elapsed ? elapsed : 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&source->total, elapsed, memory_order_relaxed);
+        atomic_fetch_add_explicit(&source->count, 1, memory_order_release);
+    }
+}
+
+OSStatus routerStart(void) {
+    mach_timebase_info(&timebase);
+    OSStatus status = MIDIClientCreateWithBlock(CFSTR("MIDI Router"), &client, NULL);
+    if (status) return status;
+    status = MIDIOutputPortCreate(client, CFSTR("Forward"), &output);
+    if (!status) status = MIDIInputPortCreateWithProtocol(client, CFSTR("Monitor"),
+        kMIDIProtocol_2_0, &input, ^(const MIDIEventList *events, void *context) {
+            forward(events, (unsigned)(uintptr_t)context);
+        });
+    if (!status) status = MIDIDestinationCreateWithProtocol(client,
+        CFSTR("MIDI Router In"), kMIDIProtocol_2_0, &appInput,
+        ^(const MIDIEventList *events, void *context) { forward(events, 0); });
+    if (status) {
+        MIDIClientDispose(client);
+    } else {
+        // Preserve Playback's port assignment and the graph's locked endpoint.
+        MIDIObjectSetIntegerProperty(appInput, kMIDIPropertyUniqueID, 0x4E4D5249);
+    }
+    return status;
+}
+
+MIDIEndpointRef routerAppInput(void) { return appInput; }
+
+OSStatus routerConnect(unsigned slot, MIDIEndpointRef endpoint) {
+    resetMeter(&sources[slot].meter);
+    atomic_store_explicit(&sources[slot].activity, 0, memory_order_relaxed);
+    atomic_store_explicit(&sources[slot].inputLists, 0, memory_order_relaxed);
+    return MIDIPortConnectSource(input, endpoint, (void *)(uintptr_t)slot);
+}
+
+void routerDisconnect(MIDIEndpointRef endpoint) {
+    MIDIPortDisconnectSource(input, endpoint);
+}
+
+void routerSetRoutes(unsigned slot, const RouterRoute *routes, unsigned count) {
+    Source *source = &sources[slot];
+    atomic_fetch_add(&source->revision, 1);
+    for (unsigned edge = 0; edge < RouterFanout; edge++) {
+        uint64_t packed = 0;
+        if (edge < count) {
+            RouterRoute route = routes[edge];
+            packed = route.destination | ((uint64_t)route.flags << 32) |
+                ((uint64_t)(uint8_t)route.transpose << 40) | ((uint64_t)route.channel << 48) | ((uint64_t)route.meter << 56);
+        }
+        atomic_store(&source->routes[edge], packed);
+    }
+    atomic_fetch_add(&source->revision, 1);
+}
+
+uint64_t routerActivity(unsigned slot) {
+    return atomic_load_explicit(&sources[slot].activity, memory_order_relaxed);
+}
+
+uint64_t routerTicks(void) { return mach_absolute_time(); }
+
+double routerMilliseconds(uint64_t ticks) {
+    return (double)ticks * timebase.numer / timebase.denom / 1000000.0;
+}
+
+void routerRead(unsigned slot, uint64_t *total, uint64_t *count, uint64_t *errors) {
+    *count = atomic_load_explicit(&sources[slot].count, memory_order_acquire);
+    *total = atomic_load_explicit(&sources[slot].total, memory_order_relaxed);
+    *errors = atomic_load_explicit(&sources[slot].errors, memory_order_relaxed);
+}
+
+OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, MIDIEndpointRef *source,
+                            MIDIEndpointRef *destination,
+                            void (^send)(uint32_t word, uint64_t timestamp)) {
+    resetMeter(&networkMeter);
+    atomic_store_explicit(&networkLast, 0, memory_order_relaxed);
+    atomic_store_explicit(&networkLists, 0, memory_order_relaxed);
+    atomic_store_explicit(&networkSent, 0, memory_order_relaxed);
+    OSStatus status = MIDISourceCreateWithProtocol(client, name, kMIDIProtocol_1_0, source);
+    if (status) return status;
+    status = MIDIDestinationCreateWithProtocol(client, name, kMIDIProtocol_1_0, destination,
+        ^(const MIDIEventList *events, void *context) {
+            if (!events->numPackets) return;
+            uint64_t now = mach_absolute_time();
+            atomic_store_explicit(&networkLast, now, memory_order_relaxed);
+            observe(&networkMeter, events, now);
+            atomic_fetch_add_explicit(&networkLists, 1, memory_order_relaxed);
+            const MIDIEventPacket *packet = events->packet;
+            for (unsigned p = 0; p < events->numPackets; p++, packet = MIDIEventPacketNext(packet)) {
+                    for (unsigned i = 0; i < packet->wordCount;) {
+                    uint32_t word = packet->words[i];
+                    unsigned type = word >> 28;
+                    if (type == 1 || type == 2) send(word, packet->timeStamp);
+                    i += widths[type];
+                }
+            }
+        });
+    if (status) {
+        MIDIEndpointDispose(*source);
+        *source = 0;
+    } else {
+        MIDIObjectSetIntegerProperty(*source, kMIDIPropertyUniqueID, baseID);
+        MIDIObjectSetIntegerProperty(*destination, kMIDIPropertyUniqueID, baseID + 1);
+    }
+    return status;
+}
+
+void routerNetworkReceive(MIDIEndpointRef source, uint32_t word, uint64_t timestamp) {
+    MIDIEventList list;
+    MIDIEventPacket *packet = MIDIEventListInit(&list, kMIDIProtocol_1_0);
+    MIDIEventListAdd(&list, sizeof list, packet, timestamp, 1, &word);
+    MIDIReceivedEventList(source, &list);
+}
+
+uint64_t routerInputLists(unsigned slot) {
+    return atomic_load_explicit(&sources[slot].inputLists, memory_order_relaxed);
+}
+
+void routerNetworkActivity(uint64_t *last, uint64_t *lists, uint64_t *sent) {
+    *last = atomic_load_explicit(&networkLast, memory_order_relaxed);
+    *lists = atomic_load_explicit(&networkLists, memory_order_relaxed);
+    *sent = atomic_load_explicit(&networkSent, memory_order_relaxed);
+}
+
+void routerNetworkMarkSent(uint64_t elapsed) {
+    atomic_store_explicit(&networkMeter.latency, elapsed ? elapsed : 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&networkSent, 1, memory_order_relaxed);
+}
+
+
+RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff) {
+    Meter *meter;
+    if (slot < RouterCapacity) meter = &sources[slot].meter;
+    else if (slot == RouterCapacity) meter = &networkMeter;
+    else meter = &outputMeters[slot - RouterCapacity - 1];
+    RouterMeter result = {0};
+    for (unsigned i = 0; i < 16; i++) {
+        uint64_t stamp = atomic_load_explicit(&meter->channels[i], memory_order_relaxed);
+        if (stamp != 0 && stamp >= cutoff) result.channels |= 1u << i;
+    }
+    result.last = atomic_load_explicit(&meter->last, memory_order_relaxed);
+    result.clock = atomic_load_explicit(&meter->clock, memory_order_relaxed);
+    result.cc = atomic_load_explicit(&meter->cc, memory_order_relaxed);
+    result.latency = atomic_load_explicit(&meter->latency, memory_order_relaxed);
+    return result;
+}
+
+void routerResetOutputMeter(unsigned slot) {
+    if (slot > 0 && slot <= RouterCapacity) resetMeter(&outputMeters[slot - 1]);
+}
+
+
+OSStatus routerVirtualPorts(CFStringRef appInputName, CFStringRef appOutputName, int32_t baseID,
+                            unsigned slot, MIDIEndpointRef *appInput, MIDIEndpointRef *appOutput) {
+    resetMeter(&sources[slot].meter);
+    atomic_store_explicit(&sources[slot].activity, 0, memory_order_relaxed);
+    atomic_store_explicit(&sources[slot].inputLists, 0, memory_order_relaxed);
+    atomic_store_explicit(&sources[slot].total, 0, memory_order_relaxed);
+    atomic_store_explicit(&sources[slot].count, 0, memory_order_relaxed);
+    atomic_store_explicit(&sources[slot].errors, 0, memory_order_relaxed);
+    OSStatus status = MIDISourceCreateWithProtocol(client, appOutputName, kMIDIProtocol_2_0, appOutput);
+    if (status) return status;
+    status = MIDIDestinationCreateWithProtocol(client, appInputName, kMIDIProtocol_2_0, appInput,
+        ^(const MIDIEventList *list, void *context) { forward(list, slot); });
+    if (!status) status = MIDIObjectSetIntegerProperty(*appInput, kMIDIPropertyUniqueID, baseID);
+    if (!status) status = MIDIObjectSetIntegerProperty(*appOutput, kMIDIPropertyUniqueID, baseID + 1);
+    if (status) {
+        if (*appInput) MIDIEndpointDispose(*appInput);
+        MIDIEndpointDispose(*appOutput);
+        *appInput = 0;
+        *appOutput = 0;
+    }
+    return status;
+}

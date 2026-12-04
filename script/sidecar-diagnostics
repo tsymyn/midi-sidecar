@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+if [[ $# != 1 || "$1" == -* ]]; then
+    echo "Usage: $0 user@production-mac.local" >&2
+    exit 2
+fi
+exec ssh -o ConnectTimeout=5 -- "$1" 'set -eu
+for pid in $(pgrep -x MIDIRouter || true); do
+    socket="$HOME/.midi-sidecar/diagnostics-$pid.sock"
+    if [ -S "$socket" ]; then
+        exec /usr/bin/curl --fail --silent --show-error --max-time 5 --unix-socket "$socket" http://localhost/v1/diagnostics
+    fi
+done
+echo "Open MIDI Sidecar and enable Diagnostics for this account." >&2
+exit 1'
