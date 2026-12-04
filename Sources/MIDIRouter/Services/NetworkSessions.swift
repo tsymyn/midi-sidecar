@@ -50,6 +50,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
     private var retryAfter: [String: Date] = [:]
     private(set) var errorNotice = ""
     private(set) var deliveryNotices: [String: String] = [:]
+    private(set) var peersWithTraffic: Set<String> = []
     var name = UserDefaults.standard.string(forKey: "networkSessionName") ?? "MIDI Router RTP"
     private var transport: RTPMIDITransport?
     private var advertised: NetService?
@@ -88,11 +89,17 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
 
     func sampleDelivery(now: UInt64) {
         var notices: [String: String] = [:]
+        var traffic: Set<String> = []
         let sessions = peerSessions.map { id, session in
             (id, discovered.first(where: { $0.id == id })?.label ?? id, session.transport.meterSlot)
         }
         for (id, label, slot) in sessions + (active ? [("listener", name, UInt32(0))] : []) {
             let stats = routerNetworkDelivery(slot)
+            let connected = routerNetworkFirstObserved(slot, UInt32(NetworkHandshake))
+            if connected > 0, stats.lastSent >= connected ||
+                routerNetworkFirstObserved(slot, UInt32(NetworkFirstCoreMIDI)) >= connected {
+                traffic.insert(id)
+            }
             guard stats.lastLoss > 0 else { continue }
             if stats.lastSent > stats.lastLoss, now > stats.lastLoss,
                routerMilliseconds(now - stats.lastLoss) >= 2000 { continue }
@@ -109,6 +116,24 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
             notices[id] = "\(label): MIDI was dropped because \(reason)."
         }
         if deliveryNotices != notices { deliveryNotices = notices }
+        if peersWithTraffic != traffic { peersWithTraffic = traffic }
+    }
+
+    func startupSnapshot(peerID: String? = nil) -> [String: Any]? {
+        let slot = peerID.flatMap { peerSessions[$0]?.transport.meterSlot } ?? (peerID == nil && active ? 0 : nil)
+        guard let slot else { return nil }
+        let connected = routerNetworkFirstObserved(slot, UInt32(NetworkHandshake))
+        guard connected > 0 else { return ["handshakeComplete": false] }
+        func elapsed(_ stage: Int) -> Any {
+            let observed = routerNetworkFirstObserved(slot, UInt32(stage))
+            guard observed >= connected else { return NSNull() }
+            return routerMilliseconds(observed - connected)
+        }
+        return ["handshakeComplete": true, "firstPacketAfterHandshakeMs": elapsed(NetworkFirstPacket),
+                "firstMIDIAfterHandshakeMs": elapsed(NetworkFirstEvent),
+                "firstClockAfterHandshakeMs": elapsed(NetworkFirstClock),
+                "firstCoreMIDIAfterHandshakeMs": elapsed(NetworkFirstCoreMIDI),
+                "firstCoreMIDIClockAfterHandshakeMs": elapsed(NetworkFirstCoreMIDIClock)]
     }
 
     func deliverySnapshot(peerID: String? = nil) -> [String: Any]? {

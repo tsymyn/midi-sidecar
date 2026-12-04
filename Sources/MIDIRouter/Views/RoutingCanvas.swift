@@ -524,6 +524,10 @@ struct RoutingCanvas: View {
         let ports = wired ? model.graph.nodes.filter { $0.deviceKey == NetworkSessions.peerKey(item.id) } : []
         let live = ports.contains { model.active.contains($0.endpoint) }
         let meters = model.peerActivity[item.id] ?? [:]
+        let session = model.network.peerSessions[item.id]
+        let waiting = connected && !model.network.peersWithTraffic.contains(item.id)
+        let status = connected ? (waiting ? "Waiting for MIDI" : "Connected") :
+            !item.peer.available ? "Offline" : wired ? "Connecting" : "Discovered"
         return ZStack {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
@@ -536,8 +540,10 @@ struct RoutingCanvas: View {
                     }
                 }
                 HStack {
-                    Text(connected ? "Connected" : !item.peer.available ? "Offline" : wired ? "Connecting" : "Discovered")
-                        .foregroundStyle(connected ? Color.green : .secondary)
+                    Text(status)
+                        .foregroundStyle(waiting ? Color.yellow : connected ? Color.green : .secondary)
+                        .help(waiting ? "RTP-MIDI handshake complete. Sidecar has not seen MIDI from this session." :
+                              session?.status ?? status)
                     Spacer()
                     meterRow(Array(meters.values), networkInbound: meters[true], peer: true)
                 }.font(.caption2)

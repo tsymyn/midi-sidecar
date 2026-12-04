@@ -363,7 +363,7 @@ final class RTPMIDITransport {
                 sendCommand("NO", token: token, to: address, dataPort: dataPort)
                 return
             }
-            if dataPort { peer?.data = address }
+            if dataPort { establishDataPort(address) }
             peer?.lastSeen = now
             sendCommand("OK", token: token, to: address, dataPort: dataPort)
             report(dataPort ? "Connected to \(current.name)" : "Connecting to \(current.name)…")
@@ -372,7 +372,7 @@ final class RTPMIDITransport {
                   address.ip == current.control.ip else { return }
             if dataPort {
                 guard address.port == current.control.port + 1, current.ssrc == ssrc else { return }
-                peer?.data = address
+                establishDataPort(address)
             } else {
                 guard current.control == address, current.ssrc == 0 else { return }
                 peer?.ssrc = ssrc
@@ -388,6 +388,14 @@ final class RTPMIDITransport {
             report(command == "NO" ? "Invitation declined" : "Peer disconnected")
         default: break
         }
+    }
+
+    private func establishDataPort(_ address: Address) {
+        if peer?.data == nil {
+            routerNetworkResetIngress(meterSlot)
+            routerNetworkObserved(meterSlot, UInt32(NetworkHandshake))
+        }
+        peer?.data = address
     }
 
     private func enqueue(word: UInt32, timestamp: UInt64) {
@@ -426,6 +434,7 @@ final class RTPMIDITransport {
     private func receiveMIDI(_ packet: Data) {
         guard packet.count >= 13, packet[0] == 0x80, packet[1] & 0x7F == 0x61,
               let current = peer, packet.integer(8, as: UInt32.self) == current.ssrc else { return }
+        routerNetworkObserved(meterSlot, UInt32(NetworkFirstPacket))
         let sequence: UInt16 = packet.integer(2)
         if let previous = current.receiveSequence, Int16(bitPattern: sequence &- previous) <= 0 { return }
         peer?.receiveSequence = sequence
@@ -488,6 +497,8 @@ final class RTPMIDITransport {
                 routerRecordNetworkArrival(meterSlot, Int64(-Double(scheduled) * ticksPerUnit), hostTicks)
             }
             let wait = max(0, min(600_000, scheduled))
+            routerNetworkObserved(meterSlot, UInt32(NetworkFirstEvent))
+            if status == 0xF8 { routerNetworkObserved(meterSlot, UInt32(NetworkFirstClock)) }
             routerNetworkReceive(source, word, hostTicks + UInt64(Double(wait) * ticksPerUnit))
             deltaNeeded = true
         }

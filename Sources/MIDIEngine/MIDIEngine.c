@@ -22,6 +22,7 @@ typedef struct {
     _Atomic uint64_t count;
     _Atomic uint64_t errors;
     _Atomic unsigned revision;
+    _Atomic unsigned ingressSlot;
     _Atomic uint64_t routes[RouterFanout];
     _Atomic uint64_t pulses[RouterFanout];
     _Atomic uint64_t cableActivity[RouterFanout];
@@ -112,6 +113,26 @@ typedef struct {
     _Atomic unsigned lastLossKind;
 } Delivery;
 
+static _Atomic uint64_t ingress[RouterNetworkCapacity][NetworkIngressStageCount];
+
+void routerNetworkResetIngress(unsigned slot) {
+    for (unsigned stage = 0; stage < NetworkIngressStageCount; stage++)
+        atomic_store_explicit(&ingress[slot][stage], 0, memory_order_relaxed);
+}
+
+void routerNetworkObserved(unsigned slot, unsigned stage) {
+    _Atomic uint64_t *stamp = &ingress[slot][stage];
+    if (!atomic_load_explicit(stamp, memory_order_relaxed)) {
+        uint64_t unset = 0;
+        atomic_compare_exchange_strong_explicit(stamp, &unset, mach_absolute_time(),
+                                                memory_order_relaxed, memory_order_relaxed);
+    }
+}
+
+uint64_t routerNetworkFirstObserved(unsigned slot, unsigned stage) {
+    return atomic_load_explicit(&ingress[slot][stage], memory_order_relaxed);
+}
+
 static Delivery deliveries[RouterNetworkCapacity];
 
 void routerNetworkRecordFailure(unsigned slot, unsigned kind, int error) {
@@ -159,6 +180,10 @@ static OSStatus sendTracked(MIDIEndpointRef endpoint, const MIDIEventList *event
     return status;
 }
 
+void routerBindNetworkIngress(unsigned sourceSlot, unsigned networkSlot) {
+    atomic_store_explicit(&sources[sourceSlot].ingressSlot, networkSlot + 1, memory_order_relaxed);
+}
+
 static void forward(const MIDIEventList *events, unsigned slot) {
     Source *source = &sources[slot];
     uint64_t start = mach_absolute_time();
@@ -166,6 +191,12 @@ static void forward(const MIDIEventList *events, unsigned slot) {
     atomic_store_explicit(&source->activity, start, memory_order_relaxed);
     atomic_fetch_add_explicit(&source->inputLists, 1, memory_order_relaxed);
     observe(&source->meter, events, start);
+    unsigned ingressSlot = atomic_load_explicit(&source->ingressSlot, memory_order_relaxed);
+    if (ingressSlot) {
+        routerNetworkObserved(ingressSlot - 1, NetworkFirstCoreMIDI);
+        if (atomic_load_explicit(&source->meter.clock, memory_order_relaxed) == start)
+            routerNetworkObserved(ingressSlot - 1, NetworkFirstCoreMIDIClock);
+    }
     uint64_t routes[RouterFanout];
     // Pick up a complete routing edit before sending to any destination.
     bool ready = false;
@@ -282,6 +313,7 @@ OSStatus routerStart(void) {
 MIDIEndpointRef routerAppInput(void) { return appInput; }
 
 OSStatus routerConnect(unsigned slot, MIDIEndpointRef endpoint) {
+    atomic_store_explicit(&sources[slot].ingressSlot, 0, memory_order_relaxed);
     resetMeter(&sources[slot].meter);
     atomic_store_explicit(&sources[slot].activity, 0, memory_order_relaxed);
     atomic_store_explicit(&sources[slot].inputLists, 0, memory_order_relaxed);
@@ -335,6 +367,7 @@ OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, unsigned slot, MID
                             MIDIEndpointRef *destination,
                             void (^send)(uint32_t word, uint64_t timestamp)) {
     resetMeter(&networkMeters[slot]);
+    routerNetworkResetIngress(slot);
     Delivery *delivery = &deliveries[slot];
     for (unsigned kind = 0; kind < 4; kind++) atomic_store(&delivery->failures[kind], 0);
     atomic_store(&delivery->lastLoss, 0);
