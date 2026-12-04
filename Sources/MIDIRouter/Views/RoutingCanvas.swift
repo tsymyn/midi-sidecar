@@ -28,10 +28,10 @@ struct RoutingCanvas: View {
         let edge = max(544, devices.map { $0.rect.maxX }.max() ?? 0)
         let x = ((edge + 60) / DeviceCard.grid).rounded(.up) * DeviceCard.grid
         return model.network.discovered.enumerated().map { index, peer in
-            let initial = CGPoint(x: x + 109, y: 120 + CGFloat(index) * 168)
+            let initial = CGPoint(x: x + 125, y: 108 + CGFloat(index) * 132)
             let position = model.peerPositions[peer.id] ?? initial
-            return PeerCard(peer: peer, rect: CGRect(x: position.x - 109, y: position.y - 72,
-                                                     width: 218, height: 144))
+            return PeerCard(peer: peer, rect: CGRect(x: position.x - 125, y: position.y - 54,
+                                                     width: 250, height: 108))
         }
     }
 
@@ -206,7 +206,7 @@ struct RoutingCanvas: View {
     }
 
     private func portY(_ index: Int, in device: DeviceCard) -> CGFloat {
-        -device.height / 2 + 74 + CGFloat(index) * 44
+        -device.height / 2 + 85 + CGFloat(index) * 24
     }
 
     private func handle(_ node: Node) -> CGPoint {
@@ -216,7 +216,7 @@ struct RoutingCanvas: View {
         guard let device = devices.first(where: { $0.ports.contains(where: { $0.id == node.id }) }) else {
             return screen(node.position)
         }
-        let ports = device.orderedPorts
+        let ports = node.input ? device.outputs : device.inputs
         let index = ports.firstIndex(where: { $0.id == node.id }) ?? 0
         let point = center(device)
         return CGPoint(x: point.x + (node.input ? 1 : -1) * DeviceCard.width * zoom / 2,
@@ -288,7 +288,7 @@ struct RoutingCanvas: View {
     }
 
     private func handle(_ peer: PeerCard, source: Bool) -> CGPoint {
-        peerPoint(CGPoint(x: source ? peer.rect.maxX : peer.rect.minX, y: peer.rect.minY + (source ? 108 : 68)), for: peer)
+        peerPoint(CGPoint(x: source ? peer.rect.maxX : peer.rect.minX, y: peer.rect.minY + 86), for: peer)
     }
 
     private func peerPoint(_ point: CGPoint, for peer: PeerCard) -> CGPoint {
@@ -364,16 +364,17 @@ struct RoutingCanvas: View {
                         }
                     }.foregroundStyle(.secondary).font(.caption)
                     meterRow(meters)
+                    channelRow(meters)
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 9)
-                ForEach(Array(device.orderedPorts.enumerated()), id: \.element.id) { index, port in
-                    VStack(spacing: 3) {
-                        portLabel(port, width: DeviceCard.width - 24)
-                        channelRow(model.activity[port.endpoint])
-                    }
-                    .frame(width: DeviceCard.width - 24)
-                    .position(x: DeviceCard.width / 2, y: device.height / 2 + portY(index, in: device) + 8)
+                ForEach(Array(device.inputs.enumerated()), id: \.element.id) { index, port in
+                    portLabel(port, width: DeviceCard.width / 2 - 16)
+                        .position(x: DeviceCard.width / 4 + 5, y: device.height / 2 + portY(index, in: device))
+                }
+                ForEach(Array(device.outputs.enumerated()), id: \.element.id) { index, port in
+                    portLabel(port, width: DeviceCard.width / 2 - 16)
+                        .position(x: DeviceCard.width * 3 / 4 - 5, y: device.height / 2 + portY(index, in: device))
                 }
             }
             .frame(width: DeviceCard.width, height: device.height)
@@ -448,13 +449,15 @@ struct RoutingCanvas: View {
         .foregroundStyle(.secondary)
     }
 
-    private func channelRow(_ meter: DeviceActivity?) -> some View {
-        let channels = DeviceActivity.recent(meter?.last ?? 0, now: model.now) ? (meter?.channels ?? 0) : 0
+    private func channelRow(_ meters: [DeviceActivity]) -> some View {
+        let channels = meters.filter { DeviceActivity.recent($0.last, now: model.now) }
+            .reduce(UInt16.zero) { $0 | $1.channels }
         return HStack(spacing: 0) {
-            Text("Ch").padding(.trailing, 3)
+            Text("Ch").fixedSize().padding(.trailing, 5)
             ForEach(1...16, id: \.self) { channel in
                 let active = (channels & (1 << (channel - 1))) != 0
                 Text(channel, format: .number)
+                    .fixedSize()
                     .frame(maxWidth: .infinity)
                     .foregroundStyle(active ? Color.green : Color.white.opacity(0.38))
                     .accessibilityLabel("Channel \(channel), \(active ? "active in the last five minutes" : "idle")")
@@ -487,15 +490,14 @@ struct RoutingCanvas: View {
                     Spacer()
                     meterRow(Array(meters.values))
                 }.font(.caption2)
-                ForEach([false, true], id: \.self) { source in
-                    VStack(spacing: 3) {
-                        Text(source ? "Out" : "In").font(.caption2).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: source ? .trailing : .leading)
-                        channelRow(meters[source])
-                    }
-                    .frame(height: 35)
+                channelRow(Array(meters.values))
+                HStack {
+                    Text("In")
+                    Spacer()
+                    Text("Out")
                 }
-
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
             .padding(12)
             .frame(width: item.rect.width, height: item.rect.height, alignment: .leading)

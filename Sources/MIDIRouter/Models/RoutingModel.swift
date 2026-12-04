@@ -38,7 +38,7 @@ struct Node: Identifiable, Codable, Equatable {
 }
 
 struct DeviceCard: Identifiable {
-    static let width: CGFloat = 264
+    static let width: CGFloat = 288
     static let grid: CGFloat = 24
 
     var id: String
@@ -48,8 +48,7 @@ struct DeviceCard: Identifiable {
     var position: CGPoint { ports[0].position }
     var inputs: [Node] { ports.filter { !$0.input } }
     var outputs: [Node] { ports.filter(\.input) }
-    var orderedPorts: [Node] { inputs + outputs }
-    var height: CGFloat { 74 + CGFloat(ports.count) * 44 }
+    var height: CGFloat { 88 + CGFloat(max(inputs.count, outputs.count)) * 24 }
     var rect: CGRect {
         CGRect(x: position.x - Self.width / 2, y: position.y - height / 2,
                width: Self.width, height: height)
