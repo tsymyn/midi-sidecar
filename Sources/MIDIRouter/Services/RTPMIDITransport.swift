@@ -44,6 +44,8 @@ final class RTPMIDITransport {
     private let queue = DispatchQueue(label: "local.network-midi.rtp", qos: .userInteractive)
     private let pending = DispatchSemaphore(value: 128)
     private let name: String
+    let meterSlot: UInt32
+    private let allowsIncoming: Bool
     private let localSSRC = UInt32.random(in: 1...UInt32.max)
     private var source: MIDIEndpointRef = 0
     private(set) var destination: MIDIEndpointRef = 0
@@ -60,12 +62,15 @@ final class RTPMIDITransport {
     private let update: (String, String?) -> Void
     private(set) var port: UInt16 = 0
 
-    init(name: String, port: UInt16, update: @escaping (String, String?) -> Void) throws {
+    init(name: String, port: UInt16, baseID: Int32 = 0x4E4D5250, meterSlot: UInt32 = 0,
+         endpointName: String? = nil, allowsIncoming: Bool = true, update: @escaping (String, String?) -> Void) throws {
         self.name = name
         self.update = update
-        routerResetNetworkArrival()
+        self.meterSlot = meterSlot
+        self.allowsIncoming = allowsIncoming
+        routerResetNetworkArrival(meterSlot)
         // Keep the same virtual endpoints during transport repair.
-        let status = routerNetworkPorts(name as CFString, 0x4E4D5250, &source, &destination) { [weak self] word, timestamp in
+        let status = routerNetworkPorts((endpointName ?? name) as CFString, baseID, meterSlot, &source, &destination) { [weak self] word, timestamp in
             self?.enqueue(word: word, timestamp: timestamp)
         }
         guard status == noErr else { throw Failure(message: "Core MIDI port error \(status)") }
@@ -225,7 +230,7 @@ final class RTPMIDITransport {
     }
 
     private func leave() {
-        routerResetNetworkArrival()
+        routerResetNetworkArrival(meterSlot)
         if let peer, peer.ssrc != 0, sockets.count == 2 {
             sendCommand("BY", token: peer.token, to: peer.control, dataPort: false)
         }
@@ -309,6 +314,10 @@ final class RTPMIDITransport {
         let label = String(decoding: bytes.dropFirst(16).prefix(while: { $0 != 0 }), as: UTF8.self)
         switch command {
         case "IN":
+            guard allowsIncoming else {
+                sendCommand("NO", token: token, to: address, dataPort: dataPort)
+                return
+            }
             if !dataPort && peer == nil {
                 peer = Peer(control: address, ssrc: ssrc, token: token, name: label.isEmpty ? "RTP-MIDI peer" : label,
                             initiated: false, lastSeen: now)
@@ -340,7 +349,7 @@ final class RTPMIDITransport {
                   current.control == address || current.data == address,
                   command == "NO" || current.ssrc == ssrc else { return }
             peer = nil
-            routerResetNetworkArrival()
+            routerResetNetworkArrival(meterSlot)
             report(command == "NO" ? "Invitation declined" : "Peer disconnected")
         default: break
         }
@@ -367,7 +376,7 @@ final class RTPMIDITransport {
             if length >= 2 { packet.append(UInt8(truncatingIfNeeded: word >> 8)) }
             if length == 3 { packet.append(UInt8(truncatingIfNeeded: word)) }
             if self.send(packet, to: address, dataPort: true) {
-                routerNetworkMarkSent(routerTicks() - queued)
+                routerNetworkMarkSent(self.meterSlot, routerTicks() - queued)
             }
         }
     }
@@ -434,7 +443,7 @@ final class RTPMIDITransport {
             }
             let scheduled = base + delta
             if current.clockOffset != nil {
-                routerRecordNetworkArrival(Int64(-Double(scheduled) * ticksPerUnit), hostTicks)
+                routerRecordNetworkArrival(meterSlot, Int64(-Double(scheduled) * ticksPerUnit), hostTicks)
             }
             let wait = max(0, min(600_000, scheduled))
             routerNetworkReceive(source, word, hostTicks + UInt64(Double(wait) * ticksPerUnit))

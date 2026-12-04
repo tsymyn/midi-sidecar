@@ -36,7 +36,7 @@ The remote Mac needs macOS Remote Login enabled for that account. The helper que
 
 ## Current scope
 
-This is an early test build. The independent transport supports one IPv4 RTP-MIDI peer at a time and short MIDI 1.0 messages. Network SysEx, RTP recovery journals, and Network MIDI 2.0 are outside the current implementation. Latency readings describe local forwarding work. Verify interoperability and timing on your own rig before relying on it in a live show.
+This is an early test build. The independent transport opens an independent IPv4 RTP-MIDI session for each wired Bonjour peer and supports short MIDI 1.0 messages. Network SysEx, RTP recovery journals, and Network MIDI 2.0 are outside the current implementation. Latency readings describe local forwarding work. Verify interoperability and timing on your own rig before relying on it in a live show.
 
 ## Development and releases
 

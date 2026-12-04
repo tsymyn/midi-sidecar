@@ -6,6 +6,7 @@ struct ContentView: View {
     @State private var selectedLink: UUID?
     @State private var showingNetwork = false
     @State private var showingDiagnostics = false
+    @State private var dismissedErrors: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -41,9 +42,7 @@ struct ContentView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Device colors")
                 Spacer()
-                if !model.routeNotice.isEmpty { Text(model.routeNotice).foregroundStyle(.orange).lineLimit(1) }
                 if !model.status.isEmpty { Text(model.status).foregroundStyle(.orange) }
-                if model.errors > 0 { Text("\(model.errors) send errors").foregroundStyle(.red) }
                 if model.network.active {
                     Text(model.network.status).lineLimit(1).foregroundStyle(.secondary)
                 }
@@ -52,12 +51,44 @@ struct ContentView: View {
             .padding(12)
             Divider()
             RoutingCanvas(model: model, selectedLink: $selectedLink)
+                .overlay(alignment: .top) {
+                    VStack(spacing: 8) {
+                        ForEach(currentErrors.filter { !dismissedErrors.contains($0) }, id: \.self) { error in
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                Text(error).fixedSize(horizontal: false, vertical: true)
+                                Button {
+                                    dismissedErrors.insert(error)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dismiss error")
+                            }
+                            .padding(.horizontal, 15).padding(.vertical, 11)
+                            .foregroundStyle(.white)
+                            .background(Color(white: 0.15), in: RoundedRectangle(cornerRadius: 15))
+                            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.orange.opacity(0.55)) }
+                        }
+                    }
+                    .frame(maxWidth: 540)
+                    .padding(16)
+                }
+                .onChange(of: currentErrors) { _, errors in
+                    dismissedErrors.formIntersection(errors)
+                }
             if let link = model.graph.links.first(where: { $0.id == selectedLink }) {
                 Divider()
                 inspector(link).padding(12)
             }
         }
 
+    }
+
+    private var currentErrors: [String] {
+        [model.status, model.network.errorNotice,
+         model.errors > 0 ? "\(model.errors) MIDI send errors" : ""]
+            .filter { !$0.isEmpty }
     }
 
     private func key(_ label: String, color: Color) -> some View {

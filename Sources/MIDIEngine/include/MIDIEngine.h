@@ -1,6 +1,6 @@
 #include <CoreMIDI/CoreMIDI.h>
 
-enum { RouterCapacity = 128, RouterFanout = 64 };
+enum { RouterCapacity = 128, RouterFanout = 64, RouterNetworkCapacity = 32 };
 enum { DropTime = 1, DropControl = 2, CCOnly = 4 };
 
 OSStatus routerStart(void);
@@ -22,14 +22,14 @@ uint64_t routerTicks(void);
 double routerMilliseconds(uint64_t ticks);
 void routerRead(unsigned slot, uint64_t *total, uint64_t *count, uint64_t *errors);
 
-OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, MIDIEndpointRef *source,
+OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, unsigned networkSlot, MIDIEndpointRef *source,
                             MIDIEndpointRef *destination,
                             void (^send)(uint32_t word, uint64_t timestamp));
 void routerNetworkReceive(MIDIEndpointRef source, uint32_t word, uint64_t timestamp);
 
 uint64_t routerInputLists(unsigned slot);
-void routerNetworkActivity(uint64_t *last, uint64_t *lists, uint64_t *sent);
-void routerNetworkMarkSent(uint64_t elapsed);
+void routerNetworkActivity(unsigned slot, uint64_t *last, uint64_t *lists, uint64_t *sent);
+void routerNetworkMarkSent(unsigned slot, uint64_t elapsed);
 
 typedef struct {
     uint16_t channels;
@@ -50,6 +50,8 @@ enum { PublishVirtualSource = 128 };
 OSStatus routerVirtualPorts(CFStringRef appInputName, CFStringRef appOutputName, int32_t baseID,
                             unsigned slot, MIDIEndpointRef *appInput, MIDIEndpointRef *appOutput);
 
-void routerRecordNetworkArrival(int64_t offset, uint64_t now);
-void routerResetNetworkArrival(void);
-RouterMeter routerReadNetworkArrival(void);
+void routerRecordNetworkArrival(unsigned slot, int64_t offset, uint64_t now);
+void routerResetNetworkArrival(unsigned slot);
+RouterMeter routerReadNetworkArrival(unsigned slot);
+
+RouterMeter routerReadNetworkMeter(unsigned slot, uint64_t cutoff);

@@ -27,8 +27,8 @@ typedef struct {
 } Source;
 
 static Source sources[RouterCapacity];
-static Meter networkMeter;
-static Meter networkArrival;
+static Meter networkMeters[RouterNetworkCapacity];
+static Meter networkArrival[RouterNetworkCapacity];
 static Meter outputMeters[RouterCapacity];
 static const unsigned widths[16] = {1,1,1,2,2,4,1,1,2,2,2,3,3,4,4,4};
 
@@ -101,7 +101,7 @@ static unsigned observe(Meter *meter, const MIDIEventList *events, uint64_t now)
     return pulses;
 }
 static MIDIPortRef input, output;
-static _Atomic uint64_t networkLast, networkLists, networkSent;
+static _Atomic uint64_t networkLast[RouterNetworkCapacity], networkLists[RouterNetworkCapacity], networkSent[RouterNetworkCapacity];
 static MIDIEndpointRef appInput;
 static MIDIClientRef client;
 static mach_timebase_info_data_t timebase;
@@ -283,22 +283,22 @@ void routerRead(unsigned slot, uint64_t *total, uint64_t *count, uint64_t *error
     *errors = atomic_load_explicit(&sources[slot].errors, memory_order_relaxed);
 }
 
-OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, MIDIEndpointRef *source,
+OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, unsigned slot, MIDIEndpointRef *source,
                             MIDIEndpointRef *destination,
                             void (^send)(uint32_t word, uint64_t timestamp)) {
-    resetMeter(&networkMeter);
-    atomic_store_explicit(&networkLast, 0, memory_order_relaxed);
-    atomic_store_explicit(&networkLists, 0, memory_order_relaxed);
-    atomic_store_explicit(&networkSent, 0, memory_order_relaxed);
+    resetMeter(&networkMeters[slot]);
+    atomic_store_explicit(&networkLast[slot], 0, memory_order_relaxed);
+    atomic_store_explicit(&networkLists[slot], 0, memory_order_relaxed);
+    atomic_store_explicit(&networkSent[slot], 0, memory_order_relaxed);
     OSStatus status = MIDISourceCreateWithProtocol(client, name, kMIDIProtocol_1_0, source);
     if (status) return status;
     status = MIDIDestinationCreateWithProtocol(client, name, kMIDIProtocol_1_0, destination,
         ^(const MIDIEventList *events, void *context) {
             if (!events->numPackets) return;
             uint64_t now = mach_absolute_time();
-            atomic_store_explicit(&networkLast, now, memory_order_relaxed);
-            observe(&networkMeter, events, now);
-            atomic_fetch_add_explicit(&networkLists, 1, memory_order_relaxed);
+            atomic_store_explicit(&networkLast[slot], now, memory_order_relaxed);
+            observe(&networkMeters[slot], events, now);
+            atomic_fetch_add_explicit(&networkLists[slot], 1, memory_order_relaxed);
             const MIDIEventPacket *packet = events->packet;
             for (unsigned p = 0; p < events->numPackets; p++, packet = MIDIEventPacketNext(packet)) {
                     for (unsigned i = 0; i < packet->wordCount;) {
@@ -309,12 +309,13 @@ OSStatus routerNetworkPorts(CFStringRef name, int32_t baseID, MIDIEndpointRef *s
                 }
             }
         });
+    if (!status) status = MIDIObjectSetIntegerProperty(*source, kMIDIPropertyUniqueID, baseID);
+    if (!status) status = MIDIObjectSetIntegerProperty(*destination, kMIDIPropertyUniqueID, baseID + 1);
     if (status) {
+        if (*destination) MIDIEndpointDispose(*destination);
         MIDIEndpointDispose(*source);
         *source = 0;
-    } else {
-        MIDIObjectSetIntegerProperty(*source, kMIDIPropertyUniqueID, baseID);
-        MIDIObjectSetIntegerProperty(*destination, kMIDIPropertyUniqueID, baseID + 1);
+        *destination = 0;
     }
     return status;
 }
@@ -330,15 +331,15 @@ uint64_t routerInputLists(unsigned slot) {
     return atomic_load_explicit(&sources[slot].inputLists, memory_order_relaxed);
 }
 
-void routerNetworkActivity(uint64_t *last, uint64_t *lists, uint64_t *sent) {
-    *last = atomic_load_explicit(&networkLast, memory_order_relaxed);
-    *lists = atomic_load_explicit(&networkLists, memory_order_relaxed);
-    *sent = atomic_load_explicit(&networkSent, memory_order_relaxed);
+void routerNetworkActivity(unsigned slot, uint64_t *last, uint64_t *lists, uint64_t *sent) {
+    *last = atomic_load_explicit(&networkLast[slot], memory_order_relaxed);
+    *lists = atomic_load_explicit(&networkLists[slot], memory_order_relaxed);
+    *sent = atomic_load_explicit(&networkSent[slot], memory_order_relaxed);
 }
 
-void routerNetworkMarkSent(uint64_t elapsed) {
-    atomic_store_explicit(&networkMeter.latency, elapsed ? elapsed : 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&networkSent, 1, memory_order_relaxed);
+void routerNetworkMarkSent(unsigned slot, uint64_t elapsed) {
+    atomic_store_explicit(&networkMeters[slot].latency, elapsed ? elapsed : 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&networkSent[slot], 1, memory_order_relaxed);
 }
 
 
@@ -350,20 +351,16 @@ static void readTiming(Meter *meter, RouterMeter *result) {
     result->jitter = atomic_load_explicit(&meter->jitter, memory_order_relaxed);
 }
 
-void routerRecordNetworkArrival(int64_t offset, uint64_t now) { recordTiming(&networkArrival, offset, now); }
-void routerResetNetworkArrival(void) { resetMeter(&networkArrival); }
+void routerRecordNetworkArrival(unsigned slot, int64_t offset, uint64_t now) { recordTiming(&networkArrival[slot], offset, now); }
+void routerResetNetworkArrival(unsigned slot) { resetMeter(&networkArrival[slot]); }
 
-RouterMeter routerReadNetworkArrival(void) {
+RouterMeter routerReadNetworkArrival(unsigned slot) {
     RouterMeter result = {0};
-    readTiming(&networkArrival, &result);
+    readTiming(&networkArrival[slot], &result);
     return result;
 }
 
-RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff) {
-    Meter *meter;
-    if (slot < RouterCapacity) meter = &sources[slot].meter;
-    else if (slot == RouterCapacity) meter = &networkMeter;
-    else meter = &outputMeters[slot - RouterCapacity - 1];
+static RouterMeter readMeter(Meter *meter, uint64_t cutoff) {
     RouterMeter result = {0};
     for (unsigned i = 0; i < 16; i++) {
         uint64_t stamp = atomic_load_explicit(&meter->channels[i], memory_order_relaxed);
@@ -374,6 +371,15 @@ RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff) {
     result.cc = atomic_load_explicit(&meter->cc, memory_order_relaxed);
     result.latency = atomic_load_explicit(&meter->latency, memory_order_relaxed);
     return result;
+}
+
+RouterMeter routerReadNetworkMeter(unsigned slot, uint64_t cutoff) {
+    return readMeter(&networkMeters[slot], cutoff);
+}
+
+RouterMeter routerReadMeter(unsigned slot, uint64_t cutoff) {
+    Meter *meter = slot < RouterCapacity ? &sources[slot].meter : &outputMeters[slot - RouterCapacity - 1];
+    return readMeter(meter, cutoff);
 }
 
 void routerResetOutputMeter(unsigned slot) {

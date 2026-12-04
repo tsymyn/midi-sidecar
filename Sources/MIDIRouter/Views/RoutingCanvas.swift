@@ -27,7 +27,7 @@ struct RoutingCanvas: View {
     private var peers: [PeerCard] {
         let edge = max(544, devices.map { $0.rect.maxX }.max() ?? 0)
         let x = ((edge + 60) / DeviceCard.grid).rounded(.up) * DeviceCard.grid
-        return model.network.discovered.enumerated().map { index, peer in
+        return model.canvasPeers.enumerated().map { index, peer in
             let initial = CGPoint(x: x + 125, y: 120 + CGFloat(index) * 144)
             let position = model.peerPositions[peer.id] ?? initial
             return PeerCard(peer: peer, rect: CGRect(x: position.x - 125, y: position.y - 60,
@@ -36,8 +36,7 @@ struct RoutingCanvas: View {
     }
 
     private var devices: [DeviceCard] {
-        let hasWiredCard = model.network.discovered.contains { $0.id == model.wiredPeerID }
-        return model.cards.filter { $0.id != "router-rtp" || !hasWiredCard }
+        model.cards.filter { NetworkSessions.peerID($0.id) == nil }
     }
 
     private struct Cable {
@@ -211,7 +210,8 @@ struct RoutingCanvas: View {
     }
 
     private func handle(_ node: Node) -> CGPoint {
-        if node.deviceKey == "router-rtp", let item = peers.first(where: { $0.id == model.wiredPeerID }) {
+        if let key = node.deviceKey, let id = NetworkSessions.peerID(key),
+           let item = peers.first(where: { $0.id == id }) {
             return handle(item, source: node.input)
         }
         guard let device = devices.first(where: { $0.ports.contains(where: { $0.id == node.id }) }) else {
@@ -361,8 +361,13 @@ struct RoutingCanvas: View {
             }
             .onEnded { value in
                 defer { cable = nil }
-                guard let target = hitNode(at: value.location, source: !source),
-                      let port = model.networkPort(input: source, for: item.peer) else { return }
+                let target: Node?
+                if let peer = peers.first(where: { $0.id != item.id && closeTo(handle($0, source: !source), value.location) }) {
+                    target = model.networkPort(input: !source, for: peer.peer)
+                } else {
+                    target = hitNode(at: value.location, source: !source)
+                }
+                guard let target, let port = model.networkPort(input: source, for: item.peer) else { return }
                 model.link(port.id, target.id, peerID: item.id, undo: undo)
             }
     }
@@ -515,9 +520,9 @@ struct RoutingCanvas: View {
     }
 
     private func peerView(_ item: PeerCard) -> some View {
-        let wired = item.id == model.wiredPeerID
-        let connected = wired && model.network.status.hasPrefix("Connected")
-        let ports = wired ? model.graph.nodes.filter { $0.deviceKey == "router-rtp" } : []
+        let wired = model.isPeerWired(item.id)
+        let connected = model.network.peerSessions[item.id]?.connected == true
+        let ports = wired ? model.graph.nodes.filter { $0.deviceKey == NetworkSessions.peerKey(item.id) } : []
         let live = ports.contains { model.active.contains($0.endpoint) }
         let meters = model.peerActivity[item.id] ?? [:]
         return ZStack {
