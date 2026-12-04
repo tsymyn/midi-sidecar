@@ -251,6 +251,9 @@ struct RoutingCanvas: View {
         let selected = selectedLink == link.id
         return ZStack {
             path.stroke(selected ? Color.accentColor : source.kind.tint.opacity(0.75), lineWidth: selected ? 3 : 2)
+            if let pulses = model.cablePulses[link.id], !pulses.isEmpty {
+                cableActivity(pulses, path: path, from: a, to: b, tint: source.kind.tint)
+            }
             path.strokedPath(StrokeStyle(lineWidth: 14))
                 .fill(.clear)
                 .contentShape(path.strokedPath(StrokeStyle(lineWidth: 14)))
@@ -263,6 +266,41 @@ struct RoutingCanvas: View {
                 .gesture(connect(from: source, replacing: link.id))
                 .help("Move destination end")
         }
+    }
+
+    private func cableActivity(_ pulses: [Date], path: Path, from a: CGPoint, to b: CGPoint, tint: Color) -> some View {
+        let points = (0...24).map { point(CGFloat($0) / 24, from: a, to: b) }
+        let distances = zip(points, points.dropFirst()).reduce(into: [CGFloat.zero]) { cumulative, segment in
+            cumulative.append(cumulative.last! + hypot(segment.1.x - segment.0.x, segment.1.y - segment.0.y))
+        }
+        let length = distances.last ?? 0
+        let travelTime = max(0.06, TimeInterval(length / (zoom * 15 * DeviceCard.grid)) * 0.7)
+        let active = pulses.last.map { model.cableAnimationTime.timeIntervalSince($0) < travelTime } ?? false
+        return TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { frame in
+            Canvas { context, _ in
+                guard active else { return }
+                let traveling = pulses.map { frame.date.timeIntervalSince($0) }
+                    .filter { $0 >= 0 && $0 < travelTime }
+                guard let youngest = traveling.min() else { return }
+                let strength = 1 - 0.45 * youngest / travelTime
+                context.stroke(path, with: .color(tint.opacity(0.12 * strength)), lineWidth: 12)
+                context.stroke(path, with: .color(tint.opacity(0.24 * strength)), lineWidth: 7)
+                context.stroke(path, with: .color(tint.opacity(0.7 * strength)), lineWidth: 2.6)
+                for age in traveling {
+                    let distance = CGFloat(age / travelTime) * length
+                    guard let end = distances.firstIndex(where: { $0 > distance }) else { continue }
+                    let start = end - 1
+                    let fraction = (distance - distances[start]) / (distances[end] - distances[start])
+                    let x = points[start].x + (points[end].x - points[start].x) * fraction
+                    let y = points[start].y + (points[end].y - points[start].y) * fraction
+                    context.fill(Path(ellipseIn: CGRect(x: x - 6, y: y - 6, width: 12, height: 12)),
+                                 with: .color(tint.opacity(0.24)))
+                    context.fill(Path(ellipseIn: CGRect(x: x - 2.5, y: y - 2.5, width: 5, height: 5)),
+                                 with: .color(tint))
+                }
+            }
+        }
+        .allowsHitTesting(false)
     }
 
     private struct ArrowHandle: Shape {

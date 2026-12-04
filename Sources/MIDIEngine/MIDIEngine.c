@@ -23,6 +23,7 @@ typedef struct {
     _Atomic uint64_t errors;
     _Atomic unsigned revision;
     _Atomic uint64_t routes[RouterFanout];
+    _Atomic uint64_t pulses[RouterFanout];
 } Source;
 
 static Source sources[RouterCapacity];
@@ -60,8 +61,9 @@ static void recordTiming(Meter *meter, int64_t offset, uint64_t now) {
     atomic_store_explicit(&meter->last, now, memory_order_release);
 }
 
-static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
-    if (!events->numPackets) return;
+static unsigned observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
+    if (!events->numPackets) return 0;
+    unsigned pulses = 0;
     uint64_t timestamp = 0;
     unsigned channels = 0;
     bool clock = false, cc = false;
@@ -74,13 +76,16 @@ static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
             unsigned status = (word >> 16) & 255;
             if (type == 2 || type == 4) {
                 channels |= 1u << (status & 15);
-                cc |= (status >> 4) == 11;
+                unsigned command = status >> 4;
+                cc |= command == 11;
+                pulses += command == 8 || command == 9 || command == 11;
             } else if (type == 1 && status == 0xF8) {
                 clock = true;
             }
             i += widths[type];
         }
     }
+    if (!meter) return pulses;
     while (channels) {
         unsigned index = __builtin_ctz(channels);
         atomic_store_explicit(&meter->channels[index], now, memory_order_relaxed);
@@ -93,6 +98,7 @@ static void observe(Meter *meter, const MIDIEventList *events, uint64_t now) {
     recordTiming(meter, !timestamp ? 0 : early ? -offset : offset, now);
     if (clock) atomic_store_explicit(&meter->clock, now, memory_order_relaxed);
     if (cc) atomic_store_explicit(&meter->cc, now, memory_order_relaxed);
+    return pulses;
 }
 static MIDIPortRef input, output;
 static _Atomic uint64_t networkLast, networkLists, networkSent;
@@ -101,13 +107,13 @@ static MIDIClientRef client;
 static mach_timebase_info_data_t timebase;
 
 static OSStatus sendTracked(MIDIEndpointRef endpoint, const MIDIEventList *events,
-                            unsigned slot, uint64_t start, bool publish) {
+                            unsigned slot, uint64_t start, bool publish, unsigned *pulses) {
     OSStatus status = publish ? MIDIReceivedEventList(endpoint, events) : MIDISendEventList(output, endpoint, events);
-    if (!status && slot > 0 && slot <= RouterCapacity) {
-        Meter *meter = &outputMeters[slot - 1];
+    if (!status) {
+        Meter *meter = slot > 0 && slot <= RouterCapacity ? &outputMeters[slot - 1] : NULL;
         uint64_t now = mach_absolute_time();
-        observe(meter, events, now);
-        atomic_store_explicit(&meter->latency, now > start ? now - start : 1, memory_order_relaxed);
+        *pulses += observe(meter, events, now);
+        if (meter) atomic_store_explicit(&meter->latency, now > start ? now - start : 1, memory_order_relaxed);
     }
     return status;
 }
@@ -122,8 +128,9 @@ static void forward(const MIDIEventList *events, unsigned slot) {
     uint64_t routes[RouterFanout];
     // Pick up a complete routing edit before sending to any destination.
     bool ready = false;
+    unsigned revision = 0;
     for (unsigned attempt = 0; attempt < 3 && !ready; attempt++) {
-        unsigned revision = atomic_load(&source->revision);
+        revision = atomic_load(&source->revision);
         if (revision & 1) continue;
         for (unsigned edge = 0; edge < RouterFanout; edge++)
             routes[edge] = atomic_load(&source->routes[edge]);
@@ -145,8 +152,9 @@ static void forward(const MIDIEventList *events, unsigned slot) {
         unsigned channel = (route >> 48) & 255;
         unsigned meter = (route >> 56) & 255;
         OSStatus status = noErr;
+        unsigned pulses = 0;
         if (!flags && !transpose && !channel) {
-            status = sendTracked(endpoint, events, meter, start, publish);
+            status = sendTracked(endpoint, events, meter, start, publish, &pulses);
             sent = true;
         } else {
             const MIDIEventPacket *packet = events->packet;
@@ -179,7 +187,7 @@ static void forward(const MIDIEventList *events, unsigned slot) {
                     MIDIEventPacket *next = MIDIEventListAdd(&filtered, sizeof filtered, tail,
                                                             packet->timeStamp, width, words);
                     if (!next) {
-                        OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish);
+                        OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish, &pulses);
                         if (partial) status = partial;
                         sent = true;
                         tail = MIDIEventListInit(&filtered, events->protocol);
@@ -188,12 +196,14 @@ static void forward(const MIDIEventList *events, unsigned slot) {
                     tail = next;
                 }
                 if (filtered.numPackets) {
-                    OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish);
+                    OSStatus partial = sendTracked(endpoint, &filtered, meter, start, publish, &pulses);
                     if (partial) status = partial;
                     sent = true;
                 }
             }
         }
+        if (pulses && revision == atomic_load_explicit(&source->revision, memory_order_relaxed))
+            atomic_fetch_add_explicit(&source->pulses[edge], pulses, memory_order_relaxed);
         if (status) atomic_fetch_add_explicit(&source->errors, 1, memory_order_relaxed);
     }
     if (sent) {
@@ -251,6 +261,10 @@ void routerSetRoutes(unsigned slot, const RouterRoute *routes, unsigned count) {
         atomic_store(&source->routes[edge], packed);
     }
     atomic_fetch_add(&source->revision, 1);
+}
+
+uint64_t routerCablePulses(unsigned slot, unsigned edge) {
+    return atomic_load_explicit(&sources[slot].pulses[edge], memory_order_relaxed);
 }
 
 uint64_t routerActivity(unsigned slot) {

@@ -204,6 +204,16 @@ private struct VirtualPorts {
 final class RoutingModel {
     let network = NetworkSessions()
     let diagnostics = Diagnostics()
+    private struct CableCounter {
+        var slot: UInt32
+        var edge: UInt32
+        var link: Link
+        var previous: UInt64
+    }
+
+    private var cableCounters: [UUID: CableCounter] = [:]
+    private(set) var cableAnimationTime = Date.now
+    private(set) var cablePulses: [UUID: [Date]] = [:]
     private(set) var graph: RoutingGraph
     private(set) var endpoints: [Endpoint] = []
     static let timingGraphCapacity = 120
@@ -273,6 +283,7 @@ final class RoutingModel {
         let now = routerTicks()
         self.now = now
         reconcilePeer()
+        sampleCablePulses()
         let fiveMinutes = UInt64(300_000 / routerMilliseconds(1))
         let cutoff = now > fiveMinutes ? now - fiveMinutes : 0
         var meters = activity.mapValues { previous in
@@ -805,11 +816,28 @@ final class RoutingModel {
         }
     }
 
+    private func sampleCablePulses() {
+        let now = Date.now
+        var animation = cablePulses
+        for (id, var counter) in cableCounters {
+            let count = routerCablePulses(counter.slot, counter.edge)
+            let delta = count &- counter.previous
+            guard delta > 0 else { continue }
+            counter.previous = count
+            cableCounters[id] = counter
+            let additions = (0..<Int(min(delta, 3))).map { now.addingTimeInterval(Double($0) * 0.025) }
+            animation[id] = Array(((animation[id] ?? []) + additions).suffix(24))
+        }
+        if animation != cablePulses { cablePulses = animation }
+        if !animation.isEmpty { cableAnimationTime = now }
+    }
+
     private func applyRoutes() {
         let byID = Dictionary(graph.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var activeCounters: [UUID: CableCounter] = [:]
         for source in endpoints where source.input {
             guard let slot = slots[source.ref] else { continue }
-            let routes = graph.links.compactMap { link -> RouterRoute? in
+            let routed = graph.links.compactMap { link -> (Link, RouterRoute)? in
                 let sourceNode = byID[link.source]
                 let targetNode = byID[link.destination]
                 if sourceNode?.deviceKey == "router-rtp" || targetNode?.deviceKey == "router-rtp" {
@@ -822,11 +850,24 @@ final class RoutingModel {
                 else { return nil }
                 let publish = virtualPorts[output.deviceKey]?.appOutput == output.ref
                 let flags = link.flags | (publish ? PublishVirtualSource : 0)
-                return RouterRoute(destination: output.ref, flags: UInt32(flags),
-                                   transpose: Int32(link.transpose), channel: UInt32(link.channel),
-                                   meter: outputSlots[output.id] ?? 0)
+                return (link, RouterRoute(destination: output.ref, flags: UInt32(flags),
+                                          transpose: Int32(link.transpose), channel: UInt32(link.channel),
+                                          meter: outputSlots[output.id] ?? 0))
             }
+            for (index, item) in routed.enumerated() {
+                let link = item.0
+                let edge = UInt32(index)
+                if let old = cableCounters[link.id], old.slot == slot, old.edge == edge, old.link == link {
+                    activeCounters[link.id] = old
+                } else {
+                    activeCounters[link.id] = CableCounter(slot: slot, edge: edge, link: link,
+                                                          previous: routerCablePulses(slot, edge))
+                }
+            }
+            let routes = routed.map { $0.1 }
             routes.withUnsafeBufferPointer { routerSetRoutes(slot, $0.baseAddress, UInt32($0.count)) }
         }
+        cablePulses = cablePulses.filter { activeCounters[$0.key]?.link == cableCounters[$0.key]?.link && activeCounters[$0.key] != nil }
+        cableCounters = activeCounters
     }
 }
