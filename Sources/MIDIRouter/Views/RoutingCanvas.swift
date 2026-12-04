@@ -520,14 +520,15 @@ struct RoutingCanvas: View {
 
     private func peerView(_ item: PeerCard) -> some View {
         let wired = model.isPeerWired(item.id)
-        let connected = model.network.peerSessions[item.id]?.connected == true
+        let connected = item.peer.available && model.network.peerSessions[item.id]?.connected == true
         let ports = wired ? model.graph.nodes.filter { $0.deviceKey == NetworkSessions.peerKey(item.id) } : []
-        let live = ports.contains { model.active.contains($0.endpoint) }
-        let meters = model.peerActivity[item.id] ?? [:]
+        let live = connected && ports.contains { model.active.contains($0.endpoint) }
+        let meters = connected ? model.peerActivity[item.id] ?? [:] : [:]
         let session = model.network.peerSessions[item.id]
         let waiting = connected && !model.network.peersWithTraffic.contains(item.id)
         let status = connected ? (waiting ? "Waiting for MIDI" : "Connected") :
-            !item.peer.available ? "Offline" : wired ? "Connecting" : "Discovered"
+            !item.peer.available ? "Offline" : session?.status == "Reconnecting" ? "Reconnecting" :
+            wired ? "Connecting" : "Discovered"
         return ZStack {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {

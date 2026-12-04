@@ -81,3 +81,6 @@ void routerNetworkResetIngress(unsigned slot);
 void routerNetworkObserved(unsigned slot, unsigned stage);
 uint64_t routerNetworkFirstObserved(unsigned slot, unsigned stage);
 void routerBindNetworkIngress(unsigned sourceSlot, unsigned networkSlot);
+
+uint64_t routerNetworkLastPacket(unsigned slot);
+uint64_t routerNetworkLastCoreMIDI(unsigned slot);
