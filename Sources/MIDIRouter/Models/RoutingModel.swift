@@ -209,10 +209,12 @@ final class RoutingModel {
         var edge: UInt32
         var link: Link
         var previous: UInt64
+        var baselineTraffic: UInt64
     }
 
     private var cableCounters: [UUID: CableCounter] = [:]
     private(set) var cableAnimationTime = Date.now
+    private(set) var activeCables: Set<UUID> = []
     private(set) var cablePulses: [UUID: [Date]] = [:]
     private(set) var graph: RoutingGraph
     private(set) var endpoints: [Endpoint] = []
@@ -864,7 +866,12 @@ final class RoutingModel {
     private func sampleCablePulses() {
         let now = Date.now
         var animation = cablePulses
+        var active: Set<UUID> = []
         for (id, var counter) in cableCounters {
+            let traffic = routerCableActivity(counter.slot, counter.edge)
+            if traffic != counter.baselineTraffic && DeviceActivity.recent(traffic, now: self.now) {
+                active.insert(id)
+            }
             let count = routerCablePulses(counter.slot, counter.edge)
             let delta = count &- counter.previous
             guard delta > 0 else { continue }
@@ -874,6 +881,7 @@ final class RoutingModel {
             animation[id] = Array(((animation[id] ?? []) + additions).suffix(24))
         }
         if animation != cablePulses { cablePulses = animation }
+        if active != activeCables { activeCables = active }
         if !animation.isEmpty { cableAnimationTime = now }
     }
 
@@ -902,13 +910,15 @@ final class RoutingModel {
                     activeCounters[link.id] = old
                 } else {
                     activeCounters[link.id] = CableCounter(slot: slot, edge: edge, link: link,
-                                                          previous: routerCablePulses(slot, edge))
+                                                          previous: routerCablePulses(slot, edge),
+                                                          baselineTraffic: routerCableActivity(slot, edge))
                 }
             }
             let routes = routed.map { $0.1 }
             routes.withUnsafeBufferPointer { routerSetRoutes(slot, $0.baseAddress, UInt32($0.count)) }
         }
         cablePulses = cablePulses.filter { activeCounters[$0.key]?.link == cableCounters[$0.key]?.link && activeCounters[$0.key] != nil }
+        activeCables = activeCables.filter { activeCounters[$0]?.link == cableCounters[$0]?.link && activeCounters[$0] != nil }
         cableCounters = activeCounters
     }
 }

@@ -14,6 +14,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         fileprivate var address: Data
         var available = true
         var unstable = false
+        var interfaces: [String] = []
 
         static func offline(id: String, name: String) -> Self {
             Self(id: id, name: name, host: "", isLocal: false, address: Data(), available: false)
@@ -53,6 +54,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
     private var missing: [String: Task<Void, Never>] = [:]
     private var lostAt: [String: Date] = [:]
     private var present: Set<String> = []
+    private var discoveryInterfaces: [String: [String]] = [:]
     private var resolving: Set<String> = []
     private var services: [String: NetService] = [:]
     private var generation = UUID()
@@ -214,13 +216,33 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         "\(service.name).\(service.type)\(service.domain)"
     }
 
+    private static func interfaceLabel(_ interface: NWInterface) -> String {
+        let name = interface.name
+        if name.hasPrefix("utun") || name.hasPrefix("tun") || name.hasPrefix("tap") {
+            return "Tunnel (\(name))"
+        }
+        if name.hasPrefix("feth") { return "Virtual (\(name))" }
+        switch interface.type {
+        case .wifi: return "Wi-Fi (\(name))"
+        case .wiredEthernet: return "Ethernet (\(name))"
+        case .loopback: return "This Mac"
+        case .cellular: return "Cellular (\(name))"
+        case .other: return name
+        @unknown default: return name
+        }
+    }
+
     private func updateServices(_ results: Set<NWBrowser.Result>) {
         var found: [String: NetService] = [:]
+        var interfacesByID: [String: Set<String>] = [:]
         for result in results {
-            guard case let .service(name, type, domain, _) = result.endpoint else { continue }
+            guard case let .service(name, type, domain, interface) = result.endpoint else { continue }
             let normalizedType = type.hasSuffix(".") ? type : type + "."
             let service = NetService(domain: domain, type: normalizedType, name: name)
-            found[key(service)] = service
+            let id = key(service)
+            found[id] = service
+            interfacesByID[id, default: []].formUnion(result.interfaces.map(Self.interfaceLabel))
+            if let interface { interfacesByID[id, default: []].insert(Self.interfaceLabel(interface)) }
         }
         let next = Set(found.keys)
         for id in present.subtracting(next) {
@@ -238,6 +260,12 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
             }
         }
         present = next
+        discoveryInterfaces = interfacesByID.mapValues { $0.sorted() }
+        for index in discovered.indices {
+            if let labels = discoveryInterfaces[discovered[index].id], discovered[index].interfaces != labels {
+                discovered[index].interfaces = labels
+            }
+        }
         for (id, service) in found where services[id] == nil {
             resolve(service, id: id)
         }
@@ -278,7 +306,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         let unstable = lostAt.removeValue(forKey: id).map { Date.now.timeIntervalSince($0) < 10 } ?? false
         var peer = Discovered(id: id, name: sender.name, host: host,
                               isLocal: Self.localAddresses().contains(ipv4), address: address,
-                              unstable: unstable)
+                              unstable: unstable, interfaces: discoveryInterfaces[id] ?? [])
         if let index = discovered.firstIndex(where: { $0.id == id }) {
             peer.unstable = peer.unstable || discovered[index].unstable
             discovered[index] = peer
