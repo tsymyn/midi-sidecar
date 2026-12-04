@@ -41,6 +41,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         fileprivate var generation: UUID
         fileprivate var addresses: [Data]
         fileprivate var failureSince: Date?
+        fileprivate var needsConnection: Bool
         var status: String
         var connected: Bool { status.hasPrefix("Connected") }
     }
@@ -153,8 +154,7 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
                     }
                 }
                 peerSessions[id] = PeerSession(transport: session, generation: token, addresses: [peer.address] + peer.alternatives,
-                                                failureSince: .now, status: "Connecting")
-                session.connect(address: peer.address, alternatives: peer.alternatives, name: peer.label)
+                                                failureSince: .now, needsConnection: true, status: "Connecting")
                 changed = true
             } catch {
                 errorNotice = "\(peer.label): \(error.localizedDescription)"
@@ -162,6 +162,18 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
             }
         }
         return changed
+    }
+
+    // Invite only after Core MIDI is subscribed and the routing table is installed.
+    func connectPreparedPeers(subscribedSources: Set<MIDIEndpointRef>) {
+        for (id, var session) in peerSessions where session.needsConnection {
+            guard let source = session.transport.endpoints.first, subscribedSources.contains(source) else { continue }
+            guard let address = session.addresses.first else { continue }
+            session.needsConnection = false
+            peerSessions[id] = session
+            let label = discovered.first(where: { $0.id == id })?.label ?? id
+            session.transport.connect(address: address, alternatives: Array(session.addresses.dropFirst()), name: label)
+        }
     }
 
     func startBrowsing() {
@@ -367,7 +379,9 @@ final class NetworkSessions: NSObject, @preconcurrency NetServiceDelegate {
         let candidates = [peer.address] + peer.alternatives
         if var current = peerSessions[id], Set(current.addresses) != Set(candidates) {
             current.addresses = candidates
-            current.transport.connect(address: peer.address, alternatives: peer.alternatives, name: peer.label)
+            if !current.needsConnection {
+                current.transport.connect(address: peer.address, alternatives: peer.alternatives, name: peer.label)
+            }
             peerSessions[id] = current
         }
     }
